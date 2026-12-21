@@ -134,12 +134,6 @@ pub async fn ground_search<P: Platform>(
     q: &GroundQuery,
     person_token: &str,
 ) -> Result<Value, GroundStoreError> {
-    if ground_store_down(p.now_ms()) {
-        return Err(GroundStoreError::new(
-            503,
-            "ground_unavailable: skipped while the breaker is open",
-        ));
-    }
     let mut base = cfg.nyuchi_api_url.clone().unwrap_or_default();
     while base.ends_with('/') {
         base.pop();
@@ -154,6 +148,62 @@ pub async fn ground_search<P: Platform>(
         body: Some(body(q).to_string()),
         timeout_ms: Some(GROUND_TIMEOUT_MS),
     };
+    send(p, req).await
+}
+
+/// Ground through the Nyuchi Servers API (`api.nyuchiservers.com`), the
+/// internal Rust API that owns Shamwari's data since Core was retired
+/// (shamwari#266, #66). On only with `SERVERS_API_ENABLED = "true"` and the
+/// gateway's service credential set; it then answers every search, for a
+/// signed-in person and for an API key alike.
+pub fn servers_ground_configured(cfg: &Config) -> bool {
+    crate::keys::servers_api_enabled(cfg) && crate::keys::servers_api(cfg).is_some()
+}
+
+/// `POST {SERVERS_API_URL}/v1/shamwari/ground/search` with the gateway's
+/// service credential (bearer token plus the internal key), naming the owner
+/// in `x-shamwari-person`. The Servers API binds a personal-scope search to
+/// that header and refuses a body that disagrees, and it makes the Rule 1
+/// checks again before it reads anything (a personal scope to the cloud, an
+/// embedded mind query). It answers `{scope, hit, chunks}`, each chunk
+/// carrying its scope, which `ground()` checks as it checks Core's answer.
+pub async fn servers_ground_search<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    q: &GroundQuery,
+) -> Result<Value, GroundStoreError> {
+    let api = crate::keys::servers_api(cfg)
+        .ok_or_else(|| GroundStoreError::new(503, "ground_unavailable: not configured"))?;
+    let mut headers = crate::keys::auth_headers(&api);
+    headers.push(("Content-Type".into(), "application/json".into()));
+    headers.push(("x-shamwari-person".into(), q.owner_entity_id.clone()));
+    let mut b = body(q);
+    // The Servers API reads `top_k` as a whole number from 1 to 20 and
+    // refuses `null`: leave it out when the setting is not a number, so its
+    // own default (6) applies.
+    if b.get("top_k").is_some_and(Value::is_null) {
+        if let Some(m) = b.as_object_mut() {
+            m.remove("top_k");
+        }
+    }
+    let req = HttpRequest {
+        method: "POST".into(),
+        url: format!("{}/v1/shamwari/ground/search", api.url),
+        headers,
+        body: Some(b.to_string()),
+        timeout_ms: Some(GROUND_TIMEOUT_MS),
+    };
+    send(p, req).await
+}
+
+/// One search, behind the breaker; the answer as it came, or why not.
+async fn send<P: Platform>(p: &P, req: HttpRequest) -> Result<Value, GroundStoreError> {
+    if ground_store_down(p.now_ms()) {
+        return Err(GroundStoreError::new(
+            503,
+            "ground_unavailable: skipped while the breaker is open",
+        ));
+    }
     let res = match p.fetch(req).await {
         Ok(res) => res,
         Err(e) => {
@@ -299,6 +349,199 @@ mod tests {
 
     fn fetches(p: &FakePlatform) -> usize {
         p.requests.borrow().len()
+    }
+
+    // Ground through the Servers API (Core retired, shamwari#266)
+
+    fn servers_env() -> Config {
+        Config {
+            servers_api_enabled: Some("true".into()),
+            servers_api_url: Some("https://servers.example/".into()),
+            servers_api_token: Some("servers-token".into()),
+            servers_api_internal_key: Some("nyk_a.nys_b".into()),
+            ..env()
+        }
+    }
+
+    fn header<'a>(r: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn the_servers_api_is_used_only_when_switched_on_and_configured() {
+        assert!(servers_ground_configured(&servers_env()));
+        let off = Config {
+            servers_api_enabled: Some("false".into()),
+            ..servers_env()
+        };
+        assert!(!servers_ground_configured(&off));
+        let no_token = Config {
+            servers_api_token: None,
+            ..servers_env()
+        };
+        assert!(!servers_ground_configured(&no_token));
+        assert!(!servers_ground_configured(&env()));
+    }
+
+    #[test]
+    fn searches_the_servers_api_with_the_service_credential_and_names_the_person() {
+        let p = platform();
+        let answer = json!({ "scope": "platform", "hit": true, "chunks": [section_56()] });
+        p.on("https://", 200, &answer.to_string());
+        let out = block_on(servers_ground_search(&p, &servers_env(), &q())).unwrap();
+        assert_eq!(out["hit"], true);
+        let req = p.requests.borrow()[0].clone();
+        assert_eq!(req.url, "https://servers.example/v1/shamwari/ground/search");
+        assert_eq!(req.method, "POST");
+        assert_eq!(header(&req, "Authorization"), Some("Bearer servers-token"));
+        assert_eq!(header(&req, "x-nyuchi-internal-key"), Some("nyk_a.nys_b"));
+        assert_eq!(header(&req, "x-shamwari-person"), Some("e-1"));
+        assert_eq!(req.timeout_ms, Some(GROUND_TIMEOUT_MS));
+        let sent: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+        // Only the fields the Servers API accepts (it refuses unknown ones).
+        assert_eq!(
+            sent,
+            json!({
+                "query": "What does section 56 say?",
+                "embedding": [0.5, 0.25],
+                "owner_entity_id": "e-1",
+                "scope": "platform",
+                "destination": "cloud",
+                "language": "en",
+                "top_k": 6,
+            })
+        );
+    }
+
+    #[test]
+    fn leaves_top_k_out_for_the_servers_api_when_it_is_not_a_number() {
+        let p = platform();
+        p.on(
+            "https://",
+            200,
+            r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+        );
+        let query = GroundQuery {
+            top_k: f64::NAN,
+            ..q()
+        };
+        block_on(servers_ground_search(&p, &servers_env(), &query)).unwrap();
+        let sent: Value =
+            serde_json::from_str(p.requests.borrow()[0].body.as_deref().unwrap()).unwrap();
+        assert!(sent.get("top_k").is_none());
+    }
+
+    #[test]
+    fn grounds_an_api_key_caller_through_the_servers_api_and_never_asks_core_or_the_nyuchi_api() {
+        let p = platform();
+        let answer = json!({ "scope": "platform", "hit": true, "chunks": [section_56()] });
+        p.on_fn(move |r| {
+            assert_eq!(
+                host(&r.url),
+                "servers.example",
+                "only the Servers API is asked"
+            );
+            Some(Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: answer.to_string(),
+            }))
+        });
+        let cfg = servers_env();
+        let r = block_on(ground(
+            &p,
+            &cfg,
+            |b| core_via(&p, &cfg, b),
+            &equal(),
+            "e-1",
+            &cloud(),
+            Some("en"),
+            None,
+        ))
+        .unwrap();
+        assert!(r.hit);
+        assert!(!r.unavailable);
+        assert_eq!(r.chunks.len(), 1);
+        assert!(r
+            .system_prompt
+            .contains("All persons are equal before the law."));
+    }
+
+    #[test]
+    fn a_signed_in_persons_token_never_reaches_the_servers_api() {
+        let p = platform();
+        p.on(
+            "https://",
+            200,
+            r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+        );
+        let cfg = servers_env();
+        block_on(ground(
+            &p,
+            &cfg,
+            |b| core_via(&p, &cfg, b),
+            &equal(),
+            "e-1",
+            &cloud(),
+            Some("en"),
+            Some(TOKEN),
+        ))
+        .unwrap();
+        for r in p.requests.borrow().iter() {
+            assert!(r.headers.iter().all(|(_, v)| !v.contains(TOKEN)));
+            assert!(r.body.as_deref().is_none_or(|b| !b.contains(TOKEN)));
+        }
+        assert!(p
+            .requests
+            .borrow()
+            .iter()
+            .any(|r| host(&r.url) == "servers.example"));
+    }
+
+    #[test]
+    fn a_servers_api_outage_degrades_to_ungrounded_not_an_error() {
+        let p = platform();
+        p.on("https://", 503, "down");
+        let cfg = servers_env();
+        let r = block_on(ground(
+            &p,
+            &cfg,
+            |b| core_via(&p, &cfg, b),
+            &equal(),
+            "e-1",
+            &cloud(),
+            Some("en"),
+            None,
+        ))
+        .unwrap();
+        assert!(!r.hit);
+        assert!(r.unavailable);
+    }
+
+    #[test]
+    fn a_servers_api_answer_for_another_scope_is_not_used() {
+        let p = platform();
+        let mut c = section_56();
+        c["scope"] = json!("community");
+        let answer = json!({ "scope": "community", "hit": true, "chunks": [c] });
+        p.on("https://", 200, &answer.to_string());
+        let cfg = servers_env();
+        let r = block_on(ground(
+            &p,
+            &cfg,
+            |b| core_via(&p, &cfg, b),
+            &equal(),
+            "e-1",
+            &cloud(),
+            Some("en"),
+            None,
+        ))
+        .unwrap();
+        assert!(r.chunks.is_empty());
+        assert!(r.unavailable);
     }
 
     // Ground in Mongo through the Nyuchi API: the call

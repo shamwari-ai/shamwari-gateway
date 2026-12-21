@@ -8,7 +8,10 @@
 //! [`crate::gateway::handle_ground_context`].
 
 use crate::config::Config;
-use crate::ground_store::{ground_search, ground_store_configured, GroundQuery};
+use crate::ground_store::{
+    ground_search, ground_store_configured, servers_ground_configured, servers_ground_search,
+    GroundQuery,
+};
 use crate::lang::js;
 use crate::own_sites::{rank_own_sites, search_own_sites};
 use crate::platform::Platform;
@@ -263,25 +266,30 @@ where
             json!(decision.without_own_information),
         );
 
-        // Mongo through the Nyuchi API when configured; Core otherwise. Both
-        // answer in the same shape and both make the Rule 1 checks again
-        // before they read anything (scope.rs is the fast path).
-        let res = match person_token.filter(|_| ground_store_configured(cfg, person_token)) {
-            Some(token) => {
-                let q = GroundQuery {
-                    query: question.to_owned(),
-                    embedding: embedding.clone(),
-                    owner_entity_id: owner_entity_id.to_owned(),
-                    scope: scope.as_str().to_owned(),
-                    destination: destination.as_str().to_owned(),
-                    language: language.map(str::to_owned),
-                    top_k,
-                };
-                ground_search(p, cfg, &q, token)
+        // The Servers API when it is switched on (Core is retired, #266);
+        // otherwise Mongo through the Nyuchi API for a signed-in person, and
+        // Core last. All answer in the same shape and all make the Rule 1
+        // checks again before they read anything (scope.rs is the fast path).
+        let q = GroundQuery {
+            query: question.to_owned(),
+            embedding: embedding.clone(),
+            owner_entity_id: owner_entity_id.to_owned(),
+            scope: scope.as_str().to_owned(),
+            destination: destination.as_str().to_owned(),
+            language: language.map(str::to_owned),
+            top_k,
+        };
+        let res = if servers_ground_configured(cfg) {
+            servers_ground_search(p, cfg, &q)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            match person_token.filter(|_| ground_store_configured(cfg, person_token)) {
+                Some(token) => ground_search(p, cfg, &q, token)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string()),
+                None => core_search(Value::Object(body)).await,
             }
-            None => core_search(Value::Object(body)).await,
         };
         // Ungrounded is degraded, not broken. Answer anyway and say so.
         let found = res.and_then(|r| checked(&r, scope));

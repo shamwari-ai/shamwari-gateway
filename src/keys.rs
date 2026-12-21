@@ -120,14 +120,14 @@ pub fn usage_event_payload(doc: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
-struct ServersApiConn {
-    url: String,
+pub(crate) struct ServersApiConn {
+    pub(crate) url: String,
     token: String,
     /// Second factor the internal routes require, when the owner has set one.
     internal_key: Option<String>,
 }
 
-fn servers_api(cfg: &Config) -> Option<ServersApiConn> {
+pub(crate) fn servers_api(cfg: &Config) -> Option<ServersApiConn> {
     let url = cfg.get(&cfg.servers_api_url)?;
     let token = cfg.get(&cfg.servers_api_token)?;
     Some(ServersApiConn {
@@ -138,7 +138,7 @@ fn servers_api(cfg: &Config) -> Option<ServersApiConn> {
 }
 
 /// Bearer token plus, when configured, the internal key the Servers API requires.
-fn auth_headers(api: &ServersApiConn) -> Vec<(String, String)> {
+pub(crate) fn auth_headers(api: &ServersApiConn) -> Vec<(String, String)> {
     let mut h = vec![("Authorization".to_owned(), format!("Bearer {}", api.token))];
     if let Some(k) = &api.internal_key {
         h.push(("x-nyuchi-internal-key".to_owned(), k.clone()));
