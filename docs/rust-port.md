@@ -206,17 +206,19 @@ custom_domain = true }]` to `wrangler.toml` here, and remove the `routes`
 4. **Turn the sink on** once it has a home (step 5): set `SINK_ENABLED =
    "true"` (or remove it) here.
 5. **Set the secrets** on `shamwari-gateway-rs`: `CHANNEL_WEBHOOK_SECRET`,
-   `CHANNEL_API_KEY`, and the Servers API credential, `SERVERS_API_URL`,
-   `SERVERS_API_TOKEN` and `SERVERS_API_INTERNAL_KEY` (a token and an internal
-   key that both carry the `shamwari` scope). Then set
-   `SERVERS_API_ENABLED = "true"`. Python Core is retired (its Fly host no
-   longer resolves, so `CORE_URL` answers nothing): with the Servers API on,
-   API keys, quotas **and Ground** all go to it, and nothing waits on Core.
-   Ground then serves every caller, a signed-in person and an API key alike,
-   with the gateway's service credential and the owner named in
-   `x-shamwari-person` (shamwari#266). The sink still writes to Core's
-   `/sink/bulk` until the Servers API serves it (nyuchi-servers-api#46), so
-   keep `SINK_ENABLED = "false"` until then.
+   `CHANNEL_API_KEY`, and the Servers API credential, `SERVERS_API_TOKEN` and
+   `SERVERS_API_INTERNAL_KEY` (a token and an internal key that both carry the
+   `shamwari` scope). Then set `SERVERS_API_ENABLED = "true"`. The Worker
+   reaches the Servers API by the `SERVERS_API` service binding to
+   `nyuchi-servers-api-edge` (`wrangler.toml`), so no request leaves
+   Cloudflare and no hostname is configured; `SERVERS_API_URL` is only for a
+   Worker without the binding. Python Core is retired (its Fly host no longer
+   resolves): with the Servers API on, API keys, quotas **and Ground** all go
+   over the binding, and nothing waits on Core. Ground then serves every
+   caller, a signed-in person and an API key alike, with the gateway's service
+   credential and the owner named in `x-shamwari-person` (shamwari#266). The
+   sink still writes to Core's `/sink/bulk` until the Servers API serves it
+   (nyuchi-servers-api#46), so keep `SINK_ENABLED = "false"` until then.
 6. **Soak.** Watch Workers Logs, the `shamwari-sink` backlog and DLQ, and
    `platform.serviceHealth` for at least a week, with the TypeScript Worker
    still deployed (no route) so a rollback is moving the route back.

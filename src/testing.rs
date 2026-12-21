@@ -14,8 +14,10 @@ pub struct FakePlatform {
     /// Tried in order; the first that answers wins. No answer is a network error.
     pub responders: RefCell<Vec<Responder>>,
     pub ai: RefCell<Vec<AiResponder>>,
-    /// Every outbound request, in order.
+    /// Every outbound request, in order (over a service binding or not).
     pub requests: RefCell<Vec<HttpRequest>>,
+    /// The binding each `fetch_service` call went over, in order.
+    pub services: RefCell<Vec<String>>,
     /// Every `AI.run` call: (model, input, options).
     pub ai_calls: RefCell<Vec<(String, Value, Option<Value>)>>,
     pub kv: RefCell<HashMap<String, String>>,
@@ -72,6 +74,11 @@ impl Platform for FakePlatform {
             }
         }
         Err(format!("no fake answer for {} {}", req.method, req.url))
+    }
+
+    async fn fetch_service(&self, binding: &str, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.services.borrow_mut().push(binding.to_owned());
+        self.fetch(req).await
     }
 
     async fn ai_run(

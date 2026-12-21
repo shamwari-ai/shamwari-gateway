@@ -148,7 +148,7 @@ pub async fn ground_search<P: Platform>(
         body: Some(body(q).to_string()),
         timeout_ms: Some(GROUND_TIMEOUT_MS),
     };
-    send(p, req).await
+    send(p, req, None).await
 }
 
 /// Ground through the Nyuchi Servers API (`api.nyuchiservers.com`), the
@@ -193,18 +193,26 @@ pub async fn servers_ground_search<P: Platform>(
         body: Some(b.to_string()),
         timeout_ms: Some(GROUND_TIMEOUT_MS),
     };
-    send(p, req).await
+    send(p, req, Some(&api)).await
 }
 
 /// One search, behind the breaker; the answer as it came, or why not.
-async fn send<P: Platform>(p: &P, req: HttpRequest) -> Result<Value, GroundStoreError> {
+async fn send<P: Platform>(
+    p: &P,
+    req: HttpRequest,
+    servers: Option<&crate::keys::ServersApiConn>,
+) -> Result<Value, GroundStoreError> {
     if ground_store_down(p.now_ms()) {
         return Err(GroundStoreError::new(
             503,
             "ground_unavailable: skipped while the breaker is open",
         ));
     }
-    let res = match p.fetch(req).await {
+    let sent = match servers {
+        Some(api) => crate::keys::servers_fetch(p, api, req).await,
+        None => p.fetch(req).await,
+    };
+    let res = match sent {
         Ok(res) => res,
         Err(e) => {
             set_down_until(p.now_ms() + GROUND_COOLDOWN_MS);
@@ -414,6 +422,47 @@ mod tests {
                 "top_k": 6,
             })
         );
+    }
+
+    #[test]
+    fn searches_over_the_service_binding_when_the_worker_has_it() {
+        let p = platform();
+        p.on(
+            "https://servers-api.internal/",
+            200,
+            r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+        );
+        let bound = Config {
+            servers_api_url: None,
+            servers_api_binding: true,
+            ..servers_env()
+        };
+        assert!(servers_ground_configured(&bound));
+        block_on(servers_ground_search(&p, &bound, &q())).unwrap();
+        assert_eq!(*p.services.borrow(), vec!["SERVERS_API".to_owned()]);
+        let req = p.requests.borrow()[0].clone();
+        assert_eq!(
+            req.url,
+            "https://servers-api.internal/v1/shamwari/ground/search"
+        );
+        assert_eq!(header(&req, "Authorization"), Some("Bearer servers-token"));
+        assert_eq!(header(&req, "x-shamwari-person"), Some("e-1"));
+    }
+
+    #[test]
+    fn the_nyuchi_api_search_never_goes_over_the_servers_api_binding() {
+        let p = platform();
+        p.on(
+            "https://",
+            200,
+            r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+        );
+        let cfg = Config {
+            servers_api_binding: true,
+            ..env()
+        };
+        block_on(ground_search(&p, &cfg, &q(), TOKEN)).unwrap();
+        assert!(p.services.borrow().is_empty());
     }
 
     #[test]

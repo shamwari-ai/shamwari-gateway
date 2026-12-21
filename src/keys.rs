@@ -120,21 +120,52 @@ pub fn usage_event_payload(doc: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
+/// The service binding to the Servers API's edge Worker
+/// (`nyuchi-servers-api-edge`), named in `wrangler.toml`.
+pub const SERVERS_API_BINDING: &str = "SERVERS_API";
+
+/// The origin written into a request sent over the binding. A service binding
+/// ignores the host (the request goes to the bound Worker whatever it says);
+/// this one is not a real address and resolves nowhere, so a request built
+/// for the binding can never reach the internet by mistake.
+pub const SERVERS_API_BINDING_ORIGIN: &str = "https://servers-api.internal";
+
 pub(crate) struct ServersApiConn {
     pub(crate) url: String,
+    /// Send over [`SERVERS_API_BINDING`] instead of the public internet.
+    binding: bool,
     token: String,
     /// Second factor the internal routes require, when the owner has set one.
     internal_key: Option<String>,
 }
 
 pub(crate) fn servers_api(cfg: &Config) -> Option<ServersApiConn> {
-    let url = cfg.get(&cfg.servers_api_url)?;
     let token = cfg.get(&cfg.servers_api_token)?;
+    let url = if cfg.servers_api_binding {
+        SERVERS_API_BINDING_ORIGIN
+    } else {
+        cfg.get(&cfg.servers_api_url)?
+    };
     Some(ServersApiConn {
         url: url.strip_suffix('/').unwrap_or(url).to_owned(),
+        binding: cfg.servers_api_binding,
         token: token.to_owned(),
         internal_key: cfg.get(&cfg.servers_api_internal_key).map(str::to_owned),
     })
+}
+
+/// One request to the Servers API: over the service binding when the Worker
+/// has it, otherwise to `SERVERS_API_URL`.
+pub(crate) async fn servers_fetch<P: Platform>(
+    p: &P,
+    api: &ServersApiConn,
+    req: HttpRequest,
+) -> Result<HttpResponse, String> {
+    if api.binding {
+        p.fetch_service(SERVERS_API_BINDING, req).await
+    } else {
+        p.fetch(req).await
+    }
 }
 
 /// Bearer token plus, when configured, the internal key the Servers API requires.
@@ -262,15 +293,18 @@ impl KeyService {
                     .append_pair("owner_entity_id", owner_entity_id)
                     .append_pair("billing_period", billing_period)
                     .finish();
-                let res = p
-                    .fetch(HttpRequest {
+                let res = servers_fetch(
+                    p,
+                    &api,
+                    HttpRequest {
                         method: "GET".into(),
                         url: format!("{}/v1/shamwari/usage/rollup?{q}", api.url),
                         headers: auth_headers(&api),
                         body: None,
                         timeout_ms: Some(ROLLUP_TIMEOUT_MS),
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 if !res.ok() {
                     return Err(format!("servers api rollup {}", res.status));
                 }
@@ -353,15 +387,18 @@ async fn servers_verify<P: Platform>(
     };
     let mut headers = auth_headers(&api);
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-    let Ok(res) = p
-        .fetch(HttpRequest {
+    let Ok(res) = servers_fetch(
+        p,
+        &api,
+        HttpRequest {
             method: "POST".into(),
             url: format!("{}/v1/shamwari/keys/verify", api.url),
             headers,
             body: Some(json!({ "key_prefix": key_prefix, "key_hash": key_hash }).to_string()),
             timeout_ms: Some(VERIFY_TIMEOUT_MS),
-        })
-        .await
+        },
+    )
+    .await
     else {
         return VerifyOutcome::Unavailable;
     };
@@ -461,15 +498,18 @@ async fn servers_record<P: Platform>(
     let api = servers_api(cfg).ok_or("servers api not configured")?;
     let mut headers = auth_headers(&api);
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-    let res = p
-        .fetch(HttpRequest {
+    let res = servers_fetch(
+        p,
+        &api,
+        HttpRequest {
             method: "POST".into(),
             url: format!("{}/v1/shamwari/usage/events", api.url),
             headers,
             body: Some(json!({ "events": [usage_event_payload(doc)] }).to_string()),
             timeout_ms: Some(METER_TIMEOUT_MS),
-        })
-        .await?;
+        },
+    )
+    .await?;
     if !res.ok() {
         return Err(format!("servers api usage {}", res.status));
     }
@@ -837,6 +877,51 @@ mod tests {
         let v = serde_json::to_value(&ctx).unwrap();
         assert!(v.get("scope_label").is_none());
         assert_eq!(ctx.scopes, None);
+    }
+
+    #[test]
+    fn with_the_binding_every_route_goes_over_it_and_needs_no_public_url() {
+        let p = Rec::new();
+        let b = "https://servers-api.internal/v1/shamwari";
+        p.on(&format!("{b}/keys/verify"), 200, &good().to_string())
+            .on(&format!("{b}/usage/rollup"), 200, r#"{"total_tokens":1}"#)
+            .on(&format!("{b}/usage/events"), 200, "{}");
+        let bound = Config {
+            servers_api_url: None,
+            servers_api_binding: true,
+            servers_api_internal_key: Some("nyk_a.nys_b".into()),
+            ..servers()
+        };
+        assert!(matches!(
+            block_on(KeyService::ServersApi.verify(&p, &bound, "sk_shamwari_", "h")),
+            VerifyOutcome::Ok(_)
+        ));
+        block_on(KeyService::ServersApi.usage_total(&p, &bound, "e1", "2026-10")).unwrap();
+        block_on(UsageMeter::ServersApi.record(&p, &bound, &doc(json!({ "requestId": "r" }))));
+        assert_eq!(
+            *p.services.borrow(),
+            vec![SERVERS_API_BINDING.to_owned(); 3]
+        );
+        for r in p.requests.borrow().iter() {
+            assert!(r.url.starts_with(SERVERS_API_BINDING_ORIGIN), "{}", r.url);
+            assert_eq!(header(r, "Authorization"), Some("Bearer servers-token"));
+            assert_eq!(header(r, "x-nyuchi-internal-key"), Some("nyk_a.nys_b"));
+        }
+    }
+
+    #[test]
+    fn without_the_binding_or_a_url_the_servers_api_is_not_configured_and_fails_closed() {
+        let p = Rec::new();
+        let none = Config {
+            servers_api_url: None,
+            servers_api_binding: false,
+            ..servers()
+        };
+        assert!(matches!(
+            block_on(KeyService::ServersApi.verify(&p, &none, "sk_shamwari_", "h")),
+            VerifyOutcome::Unavailable
+        ));
+        assert!(p.requests.borrow().is_empty());
     }
 
     #[test]

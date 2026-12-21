@@ -69,18 +69,8 @@ fn to_js(v: &Value) -> std::result::Result<JsValue, String> {
 
 impl Platform for WorkerPlatform {
     async fn fetch(&self, req: HttpRequest) -> std::result::Result<HttpResponse, String> {
-        let headers = Headers::new();
-        for (k, v) in &req.headers {
-            headers.set(k, v).map_err(|e| e.to_string())?;
-        }
-        let mut init = RequestInit::new();
-        init.with_method(Method::from(req.method.clone()))
-            .with_headers(headers);
-        if let Some(body) = &req.body {
-            init.with_body(Some(JsValue::from_str(body)));
-        }
-        let request = worker::Request::new_with_init(&req.url, &init).map_err(|e| e.to_string())?;
-        let mut response = match req.timeout_ms {
+        let request = worker_request(&req)?;
+        let response = match req.timeout_ms {
             Some(ms) => {
                 let controller = AbortController::default();
                 let signal = controller.signal();
@@ -94,14 +84,25 @@ impl Platform for WorkerPlatform {
                 .await
                 .map_err(|e| e.to_string())?,
         };
-        let status = response.status_code();
-        let headers = response.headers().entries().collect();
-        let body = response.text().await.map_err(|e| e.to_string())?;
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        http_response(response).await
+    }
+
+    async fn fetch_service(
+        &self,
+        binding: &str,
+        req: HttpRequest,
+    ) -> std::result::Result<HttpResponse, String> {
+        let service = self.env.service(binding).map_err(|e| e.to_string())?;
+        let request = worker_request(&req)?;
+        let call = service.fetch_request(request);
+        let response = match req.timeout_ms {
+            Some(ms) => {
+                let timer = worker::Delay::from(std::time::Duration::from_millis(ms as u64));
+                futures_util_select(call, timer, AbortController::default()).await?
+            }
+            None => call.await.map_err(|e| e.to_string())?,
+        };
+        http_response(response).await
     }
 
     async fn ai_run(
@@ -171,6 +172,35 @@ impl Platform for WorkerPlatform {
 }
 
 /// The fetch, or a timeout that aborts it, whichever finishes first.
+/// The runtime request for an [`HttpRequest`].
+fn worker_request(req: &HttpRequest) -> std::result::Result<worker::Request, String> {
+    let headers = Headers::new();
+    for (k, v) in &req.headers {
+        headers.set(k, v).map_err(|e| e.to_string())?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::from(req.method.clone()))
+        .with_headers(headers);
+    if let Some(body) = &req.body {
+        init.with_body(Some(JsValue::from_str(body)));
+    }
+    worker::Request::new_with_init(&req.url, &init).map_err(|e| e.to_string())
+}
+
+/// An [`HttpResponse`] from the runtime's response.
+async fn http_response(
+    mut response: worker::Response,
+) -> std::result::Result<HttpResponse, String> {
+    let status = response.status_code();
+    let headers = response.headers().entries().collect();
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
 async fn futures_util_select(
     fetch: impl std::future::Future<Output = worker::Result<worker::Response>>,
     timer: worker::Delay,
@@ -209,6 +239,7 @@ fn config_from(env: &Env) -> Config {
         servers_api_url: b("SERVERS_API_URL"),
         servers_api_token: b("SERVERS_API_TOKEN"),
         servers_api_internal_key: b("SERVERS_API_INTERNAL_KEY"),
+        servers_api_binding: env.service(crate::keys::SERVERS_API_BINDING).is_ok(),
         workos_client_id: b("WORKOS_CLIENT_ID"),
         workos_issuer: b("WORKOS_ISSUER"),
         workos_audience: b("WORKOS_AUDIENCE"),

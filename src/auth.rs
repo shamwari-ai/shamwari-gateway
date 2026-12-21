@@ -324,6 +324,14 @@ pub(crate) mod fakes {
         async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, String> {
             self.inner.fetch(req).await
         }
+
+        async fn fetch_service(
+            &self,
+            binding: &str,
+            req: HttpRequest,
+        ) -> Result<HttpResponse, String> {
+            self.inner.fetch_service(binding, req).await
+        }
         async fn ai_run(&self, m: &str, i: &Value, o: Option<&Value>) -> Result<Value, String> {
             self.inner.ai_run(m, i, o).await
         }
