@@ -25,8 +25,17 @@ command = "bash scripts/build-worker.sh"
 watch_dir = ["src", "Cargo.toml", "Cargo.lock"]
 
 [observability]
+# Addresses can carry sign-in codes, so records keep none of their query.
+redact_query_string = true
 enabled = true
 head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+[observability.issues]
+enabled = true
 
 [ai]
 binding = "AI"
