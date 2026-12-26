@@ -264,7 +264,12 @@ fn js_number(h: Option<&str>) -> f64 {
 /// adapter's scope and reach, the compact envelope, an idempotency key from
 /// the operator's id and the text, and the channel marker. Nothing about the
 /// sender.
-pub fn chat_request(adapter: &ChannelAdapter, api_key: &str, inbound_id: &str, text: &str) -> Req {
+pub fn chat_request(
+    adapter: &ChannelAdapter,
+    channel_token: &str,
+    inbound_id: &str,
+    text: &str,
+) -> Req {
     // The operator's id and the text, hashed: a retry of the same message is
     // the same key, and nothing about the sender is in it.
     let key = sha256_hex(&format!(
@@ -275,7 +280,7 @@ pub fn chat_request(adapter: &ChannelAdapter, api_key: &str, inbound_id: &str, t
         method: "POST".into(),
         url: "https://gateway.internal/v1/chat/completions".into(),
         headers: vec![
-            ("authorization".into(), format!("Bearer {api_key}")),
+            ("authorization".into(), format!("Bearer {channel_token}")),
             ("content-type".into(), "application/json".into()),
             ("idempotency-key".into(), key),
             // Marks channel traffic: it is never stored as training material.
@@ -306,9 +311,9 @@ where
     Fut: Future<Output = Result<Resp, String>>,
 {
     // Fail closed: an unconfigured channel answers nothing.
-    let (Some(secret), Some(api_key)) = (
+    let (Some(secret), Some(channel_token)) = (
         cfg.get(&cfg.channel_webhook_secret),
-        cfg.get(&cfg.channel_api_key),
+        cfg.get(&cfg.channel_token),
     ) else {
         return json_resp(&json!({ "error": "channel_not_configured" }), 503);
     };
@@ -359,7 +364,7 @@ where
     }
 
     let channel = adapter.channel.as_str();
-    let res = match chat(chat_request(adapter, api_key, &inbound.id, text)).await {
+    let res = match chat(chat_request(adapter, channel_token, &inbound.id, text)).await {
         Ok(r) => r,
         Err(e) => {
             // An outage on every inference path. The operator still gets an
@@ -503,7 +508,7 @@ mod tests {
     fn cfg() -> Config {
         Config {
             channel_webhook_secret: Some(secret().into()),
-            channel_api_key: Some("sk_shamwari_channel".into()),
+            channel_token: Some("sk_shamwari_channel".into()),
             ..Default::default()
         }
     }
@@ -724,7 +729,7 @@ mod tests {
     fn an_unconfigured_channel_answers_503_and_nothing_else() {
         for c in [
             Config {
-                channel_api_key: None,
+                channel_token: None,
                 ..cfg()
             },
             Config {
@@ -732,7 +737,7 @@ mod tests {
                 ..cfg()
             },
             Config {
-                channel_api_key: Some(String::new()),
+                channel_token: Some(String::new()),
                 ..cfg()
             },
         ] {

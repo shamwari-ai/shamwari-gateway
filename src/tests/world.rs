@@ -38,8 +38,8 @@ fn once(cell: &'static OnceLock<String>, f: impl FnOnce() -> String) -> &'static
     cell.get_or_init(f)
 }
 
-/// The caller's API key, drawn once per run.
-pub fn api_key() -> &'static str {
+/// The caller's high-entropy API token, drawn once per run.
+pub fn caller_token() -> &'static str {
     static K: OnceLock<String> = OnceLock::new();
     once(&K, || format!("sk_shamwari_{}", random_hex(16)))
 }
@@ -195,7 +195,7 @@ pub fn env() -> Config {
         cf_gateway_id: Some("gw".into()),
         cf_route_name: Some("shamwari".into()),
         channel_webhook_secret: Some(operator_secret().into()),
-        channel_api_key: Some(channel_key().into()),
+        channel_token: Some(channel_key().into()),
         ..Default::default()
     }
 }
@@ -320,7 +320,7 @@ impl World {
             cfg,
             s,
         };
-        w.set_auth(api_key(), &auth());
+        w.set_auth(caller_token(), &auth());
         w.set_auth(channel_key(), &auth());
         w
     }
@@ -337,7 +337,7 @@ impl World {
     pub fn auth_with(&self, f: impl FnOnce(&mut AuthContext)) {
         let mut a = auth();
         f(&mut a);
-        self.set_auth(api_key(), &a);
+        self.set_auth(caller_token(), &a);
     }
 
     pub fn scopes(&self, scopes: &[&str]) {
@@ -357,7 +357,10 @@ impl World {
 
     pub fn post_with(&self, path: &str, body: &Value, headers: &[(&str, &str)]) -> Resp {
         let mut h = vec![
-            ("authorization".to_owned(), format!("Bearer {}", api_key())),
+            (
+                "authorization".to_owned(),
+                format!("Bearer {}", caller_token()),
+            ),
             ("content-type".to_owned(), "application/json".to_owned()),
         ];
         for (k, v) in headers {

@@ -255,7 +255,7 @@ fn config_from(env: &Env) -> Config {
         surface: b("SURFACE"),
         mind_available: b("MIND_AVAILABLE"),
         channel_webhook_secret: b("CHANNEL_WEBHOOK_SECRET"),
-        channel_api_key: b("CHANNEL_API_KEY"),
+        channel_token: b("CHANNEL_API_KEY"),
         sink_enabled: b("SINK_ENABLED"),
     }
 }

@@ -131,7 +131,7 @@ fn an_unexpected_error_is_a_readable_500_with_cors_not_an_opaque_failure() {
         "/v1/chat/completions",
         &[
             ("origin", SITE),
-            ("authorization", &format!("Bearer {}", api_key())),
+            ("authorization", &format!("Bearer {}", caller_token())),
             ("content-type", "application/json"),
         ],
         "null",

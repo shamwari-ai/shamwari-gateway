@@ -763,7 +763,7 @@ fn the_key_path_shares_cores_breaker_a_key_check_fails_at_once_while_core_is_dow
     w.chat(LIFE_Q, json!({})); // opens the breaker
     let before = w.requests().len();
     // An uncached key: verified through Core, which is skipped while the breaker is open.
-    let other = format!("{}x", api_key());
+    let other = format!("{}x", caller_token());
     let r = w.post_with(
         "/v1/chat/completions",
         &ask(LIFE_Q, json!({})),
@@ -1031,7 +1031,7 @@ fn a_body_that_is_not_json_or_has_no_messages_is_a_400() {
         w.send(crate::http::Req {
             method: "POST".into(),
             url: "https://gw.example/v1/chat/completions".into(),
-            headers: vec![("authorization".into(), format!("Bearer {}", api_key()))],
+            headers: vec![("authorization".into(), format!("Bearer {}", caller_token()))],
             body: body.into(),
         })
     };

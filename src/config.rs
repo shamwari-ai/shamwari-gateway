@@ -38,8 +38,8 @@ pub struct Config {
     pub mind_available: Option<String>,
     /// Secret.
     pub channel_webhook_secret: Option<String>,
-    /// Secret.
-    pub channel_api_key: Option<String>,
+    /// Secret. High-entropy channel caller token (`CHANNEL_API_KEY`).
+    pub channel_token: Option<String>,
     /// "false" keeps this Worker from writing to the `shamwari-sink` queue.
     /// Off until the cutover, so parity traffic never double-writes Core.
     pub sink_enabled: Option<String>,

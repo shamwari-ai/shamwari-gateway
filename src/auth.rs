@@ -31,6 +31,11 @@ pub enum AuthResult {
 }
 
 /// Lower-case hex SHA-256 of `raw`.
+///
+/// Used as a lookup digest for high-entropy `sk_shamwari_…` tokens, idempotency
+/// fingerprints and idempotency keys. The key service stores this digest of the
+/// raw token, and the TypeScript gateway computes the same value, so the hash
+/// cannot change. These inputs are random tokens, not user-chosen passwords.
 pub(crate) fn sha256_hex(raw: &str) -> String {
     Sha256::digest(raw.as_bytes())
         .iter()

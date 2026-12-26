@@ -18,7 +18,7 @@ fn get(w: &World, headers: &[(&str, &str)], method: &str) -> crate::http::Resp {
 }
 
 fn bearer() -> String {
-    format!("Bearer {}", api_key())
+    format!("Bearer {}", caller_token())
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn refuses_a_missing_or_invalid_key_like_the_chat_endpoint() {
     let w = World::new();
     assert_eq!(get(&w, &[], "GET").status, 401);
     w.p.fake.kv.borrow_mut().insert(
-        format!("auth:{}", crate::auth::sha256_hex(api_key())),
+        format!("auth:{}", crate::auth::sha256_hex(caller_token())),
         "\"invalid\"".into(),
     );
     let r = get(&w, &[("authorization", &bearer())], "GET");
