@@ -49,6 +49,13 @@ binding = "CF_AIG_TOKEN"
 store_id = "56f84bfa8a564c54a95dbf4f4b4281b4"
 secret_name = "NYUCHI_AI_GATEWAY_TOKEN"
 
+# The Servers API (nyuchi/nyuchi-servers-api), by service binding to its edge
+# Worker: keys, usage, quotas and Ground go over it and never leave Cloudflare,
+# so no public hostname is configured here (docs/rust-port.md, The cutover).
+[[services]]
+binding = "SERVERS_API"
+service = "nyuchi-servers-api-edge"
+
 [[queues.producers]]
 binding = "SINK"
 queue = "shamwari-sink"

@@ -18,6 +18,10 @@ pub struct Config {
     pub servers_api_token: Option<String>,
     /// Secret.
     pub servers_api_internal_key: Option<String>,
+    /// True when the Worker has the `SERVERS_API` service binding to the
+    /// Servers API's edge Worker. Every Servers API call then goes over it,
+    /// and `SERVERS_API_URL` is not needed.
+    pub servers_api_binding: bool,
     pub workos_client_id: Option<String>,
     pub workos_issuer: Option<String>,
     pub workos_audience: Option<String>,
@@ -34,8 +38,8 @@ pub struct Config {
     pub mind_available: Option<String>,
     /// Secret.
     pub channel_webhook_secret: Option<String>,
-    /// Secret.
-    pub channel_api_key: Option<String>,
+    /// Secret. High-entropy channel caller token (`CHANNEL_API_KEY`).
+    pub channel_token: Option<String>,
     /// "false" keeps this Worker from writing to the `shamwari-sink` queue.
     /// Off until the cutover, so parity traffic never double-writes Core.
     pub sink_enabled: Option<String>,

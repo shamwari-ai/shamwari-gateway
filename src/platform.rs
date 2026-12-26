@@ -44,6 +44,17 @@ pub trait Platform {
     /// An outbound HTTPS request. `Err` is a network-level failure or a timeout.
     async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, String>;
 
+    /// The same request over a service binding (`[[services]]` in
+    /// `wrangler.toml`) to another Worker on the account: it never leaves
+    /// Cloudflare and needs no public hostname. `binding` names the binding;
+    /// the URL's host is ignored by the binding, its path and query are kept.
+    async fn fetch_service(&self, binding: &str, req: HttpRequest) -> Result<HttpResponse, String> {
+        // No binding unless the runtime provides one: fail closed, never
+        // fall back to the public internet.
+        let _ = req;
+        Err(format!("no service binding {binding}"))
+    }
+
     /// Run a Workers AI model. `options` is the third argument of `AI.run`
     /// (the AI Gateway options object), never part of the input.
     async fn ai_run(
