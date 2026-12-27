@@ -3,6 +3,7 @@
 //! | Route                       | Handler                                  |
 //! | --------------------------- | ---------------------------------------- |
 //! | `GET /health` (any method)  | here                                     |
+//! | `GET /v1/mcp`               | [`crate::mcp::handle_list`]                |
 //! | `GET /v1/models`            | [`crate::gateway::handle_models`]        |
 //! | `POST /v1/ground/context`   | [`crate::gateway::handle_ground_context`] |
 //! | `POST /v1/channels/sms`     | [`crate::gateway::handle_sms`]           |
@@ -59,6 +60,7 @@ pub fn dispatch<'a, P: Platform>(p: &'a P, cfg: &'a Config, req: Req) -> Dispatc
         let path = req.path();
         match (req.method.as_str(), path.as_str()) {
             (_, "/health") => Ok(health(cfg)),
+            ("GET", "/v1/mcp") => crate::mcp::handle_list(p, cfg, &req).await,
             ("GET", "/v1/models") => g::handle_models(p, cfg, &req).await,
             ("POST", "/v1/ground/context") => g::handle_ground_context(p, cfg, &req).await,
             ("POST", "/v1/channels/sms") => g::handle_sms(p, cfg, &req).await,

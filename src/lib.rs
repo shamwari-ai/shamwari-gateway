@@ -30,6 +30,7 @@ pub mod http;
 pub mod idempotency;
 pub mod keys;
 pub mod lang;
+pub mod mcp;
 pub mod model_router;
 pub mod models;
 pub mod own_sites;
