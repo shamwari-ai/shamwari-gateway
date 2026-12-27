@@ -7,8 +7,10 @@ keeps serving traffic until every route here passes parity, then the
 cutover moves the route, the cron and the queue consumer to this Worker
 in one change.
 
-Every module is ported and every route is wired. What is left is parity on
-a deployed Worker and the cutover ([below](#the-cutover)).
+The original route set is ported. Newer workspace capabilities must also
+reach parity before cutover ([below](#the-cutover)). The Rust MCP catalog
+is authenticated and lists explicit read tools; POST dispatch, its
+privacy and authorization checks, and deployed parity are still outstanding.
 
 ## How it is built
 
