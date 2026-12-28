@@ -26,12 +26,19 @@ use crate::platform::{HttpRequest, Platform};
 use serde_json::{json, Map, Value};
 use std::cell::Cell;
 
-/// The API answers a search in well under this from the edge; past it the
-/// answer goes on without sources.
-pub const GROUND_TIMEOUT_MS: u32 = 1500;
-/// After a failure (no connection, the limit above, a 5xx), later searches
+/// How long a question waits for sources before it is answered without them.
+/// In production the first search after a quiet spell ran past the old 1.5 s.
+pub const GROUND_TIMEOUT_MS: u32 = 3000;
+/// The limit when Ground IS the answer: a question that may not go to a model
+/// (Rule 1), extractive mode, or retrieval for Mind. Giving up early there
+/// only turns a slow answer into a 503.
+pub const GROUND_ONLY_TIMEOUT_MS: u32 = 8000;
+/// After an outage (no connection, a 5xx, repeated timeouts), later searches
 /// skip the API for this long.
 pub const GROUND_COOLDOWN_MS: u64 = 30_000;
+/// One slow search is usually the first after a quiet spell, and the next one
+/// is fast. This many in a row is an outage.
+pub const GROUND_TIMEOUTS_TO_OPEN: u32 = 2;
 /// A refused token (401/403) here means the API does not accept our people's
 /// sessions (not configured, or the first-party client not listed): the
 /// gateway verified the token first, so it is not this person's. That will
@@ -42,6 +49,10 @@ pub const GROUND_REFUSED_KEY_COOLDOWN_MS: u64 = 5 * 60_000;
 thread_local! {
     /// The TypeScript module's `downUntil`: one isolate, one thread.
     static DOWN_UNTIL: Cell<u64> = const { Cell::new(0) };
+    /// Why the breaker is open: a refused session cannot succeed for anyone,
+    /// an outage may already be over.
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
+    static TIMEOUTS_IN_A_ROW: Cell<u32> = const { Cell::new(0) };
 }
 
 /// True while the breaker is open.
@@ -51,11 +62,13 @@ pub fn ground_store_down(now_ms: u64) -> bool {
 
 /// For tests: close the breaker.
 pub fn reset_ground_store_breaker() {
-    DOWN_UNTIL.with(|d| d.set(0));
+    set_down_until(0);
+    TIMEOUTS_IN_A_ROW.with(|t| t.set(0));
 }
 
 fn set_down_until(ms: u64) {
     DOWN_UNTIL.with(|d| d.set(ms));
+    REFUSED.with(|r| r.set(false));
 }
 
 /// Ground in Mongo is used when the API is configured and a signed-in person
@@ -77,6 +90,20 @@ pub struct GroundQuery {
     pub language: Option<String>,
     /// `Number(GROUND_TOP_K)`, so NaN when the setting is absent or malformed.
     pub top_k: f64,
+    /// There is no answer without this search. It waits longer, and is still
+    /// tried while the breaker is open for an outage, but not while the API is
+    /// refusing our sessions. Never sent.
+    pub ground_only: bool,
+}
+
+impl GroundQuery {
+    fn timeout_ms(&self) -> u32 {
+        if self.ground_only {
+            GROUND_ONLY_TIMEOUT_MS
+        } else {
+            GROUND_TIMEOUT_MS
+        }
+    }
 }
 
 /// A refusal or failure from the store, with the status the API gave (503
@@ -146,9 +173,9 @@ pub async fn ground_search<P: Platform>(
             ("Content-Type".into(), "application/json".into()),
         ],
         body: Some(body(q).to_string()),
-        timeout_ms: Some(GROUND_TIMEOUT_MS),
+        timeout_ms: Some(q.timeout_ms()),
     };
-    send(p, req, None).await
+    send(p, req, None, q.ground_only).await
 }
 
 /// Ground through the Nyuchi Servers API (`api.nyuchiservers.com`), the
@@ -191,9 +218,9 @@ pub async fn servers_ground_search<P: Platform>(
         url: format!("{}/v1/shamwari/ground/search", api.url),
         headers,
         body: Some(b.to_string()),
-        timeout_ms: Some(GROUND_TIMEOUT_MS),
+        timeout_ms: Some(q.timeout_ms()),
     };
-    send(p, req, Some(&api)).await
+    send(p, req, Some(&api), q.ground_only).await
 }
 
 /// One search, behind the breaker; the answer as it came, or why not.
@@ -201,8 +228,9 @@ async fn send<P: Platform>(
     p: &P,
     req: HttpRequest,
     servers: Option<&crate::keys::ServersApiConn>,
+    ground_only: bool,
 ) -> Result<Value, GroundStoreError> {
-    if ground_store_down(p.now_ms()) {
+    if ground_store_down(p.now_ms()) && (!ground_only || REFUSED.with(Cell::get)) {
         return Err(GroundStoreError::new(
             503,
             "ground_unavailable: skipped while the breaker is open",
@@ -215,7 +243,13 @@ async fn send<P: Platform>(
     let res = match sent {
         Ok(res) => res,
         Err(e) => {
-            set_down_until(p.now_ms() + GROUND_COOLDOWN_MS);
+            let timeouts = TIMEOUTS_IN_A_ROW.with(|t| {
+                t.set(if e == "timeout" { t.get() + 1 } else { 0 });
+                t.get()
+            });
+            if e != "timeout" || timeouts >= GROUND_TIMEOUTS_TO_OPEN {
+                set_down_until(p.now_ms() + GROUND_COOLDOWN_MS);
+            }
             // TypeScript reports the error's name only: `TimeoutError` for the
             // limit, `TypeError` for a fetch that could not connect.
             let name = if e == "timeout" {
@@ -229,6 +263,7 @@ async fn send<P: Platform>(
             ));
         }
     };
+    TIMEOUTS_IN_A_ROW.with(|t| t.set(0));
     if !res.ok() {
         // A 5xx is an outage. A 401/403 is our people's sessions refused (see
         // above): every later search would fail the same way, so it is skipped
@@ -238,6 +273,7 @@ async fn send<P: Platform>(
             set_down_until(p.now_ms() + GROUND_COOLDOWN_MS);
         } else if res.status == 401 || res.status == 403 {
             set_down_until(p.now_ms() + GROUND_REFUSED_KEY_COOLDOWN_MS);
+            REFUSED.with(|r| r.set(true));
         } else {
             set_down_until(0);
         }
@@ -290,6 +326,7 @@ mod tests {
             destination: "cloud".into(),
             language: Some("en".into()),
             top_k: 6.0,
+            ground_only: false,
         }
     }
 
@@ -509,6 +546,7 @@ mod tests {
             &cloud(),
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         assert!(r.hit);
@@ -537,6 +575,7 @@ mod tests {
             &cloud(),
             Some("en"),
             Some(TOKEN),
+            false,
         ))
         .unwrap();
         for r in p.requests.borrow().iter() {
@@ -564,6 +603,7 @@ mod tests {
             &cloud(),
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         assert!(!r.hit);
@@ -587,6 +627,7 @@ mod tests {
             &cloud(),
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         assert!(r.chunks.is_empty());
@@ -756,17 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn a_network_failure_or_the_time_limit_counts_as_down_and_the_limit_is_short() {
-        let p = platform();
-        p.on_fn(|_| Some(Err("timeout".into())));
-        let e = block_on(ground_search(&p, &env(), &q(), TOKEN)).unwrap_err();
-        assert_eq!(
-            e,
-            GroundStoreError::new(503, "ground_unavailable: TimeoutError")
-        );
-        assert!(ground_store_down(p.now_ms()));
-        const { assert!(GROUND_TIMEOUT_MS <= 1500) };
-
+    fn a_network_failure_opens_the_breaker_at_once() {
         let p = platform();
         let e = block_on(ground_search(&p, &env(), &q(), TOKEN)).unwrap_err();
         assert_eq!(
@@ -776,6 +807,59 @@ mod tests {
         assert!(ground_store_down(p.now_ms()));
         *p.now.borrow_mut() += GROUND_COOLDOWN_MS;
         assert!(!ground_store_down(p.now_ms()));
+    }
+
+    #[test]
+    fn one_slow_search_is_not_an_outage_and_timeouts_in_a_row_are() {
+        let slow = platform();
+        slow.on_fn(|_| Some(Err("timeout".into())));
+        let fast = || {
+            let p = FakePlatform::default();
+            p.on(
+                "https://",
+                200,
+                r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+            );
+            p
+        };
+        let e = block_on(ground_search(&slow, &env(), &q(), TOKEN)).unwrap_err();
+        assert_eq!(
+            e,
+            GroundStoreError::new(503, "ground_unavailable: TimeoutError")
+        );
+        assert!(!ground_store_down(slow.now_ms()));
+        // An answer in between starts the count again.
+        block_on(ground_search(&fast(), &env(), &q(), TOKEN)).unwrap();
+        block_on(ground_search(&slow, &env(), &q(), TOKEN)).unwrap_err();
+        assert!(!ground_store_down(slow.now_ms()));
+        block_on(ground_search(&slow, &env(), &q(), TOKEN)).unwrap_err();
+        assert!(ground_store_down(slow.now_ms()));
+    }
+
+    #[test]
+    fn a_question_only_ground_can_answer_waits_longer_and_is_tried_during_an_outage() {
+        let only = GroundQuery {
+            ground_only: true,
+            ..q()
+        };
+        let p = platform();
+        p.on("https://", 502, "bad gateway");
+        block_on(ground_search(&p, &env(), &q(), TOKEN)).unwrap_err();
+        assert!(ground_store_down(p.now_ms()));
+        let e = block_on(ground_search(&p, &env(), &only, TOKEN)).unwrap_err();
+        assert_eq!(e.status, 502);
+        assert_eq!(fetches(&p), 2);
+        let sent = p.requests.borrow()[1].clone();
+        assert_eq!(sent.timeout_ms, Some(GROUND_ONLY_TIMEOUT_MS));
+        assert!(!sent.body.unwrap().contains("ground_only"));
+
+        // Not while the API is refusing our sessions: it cannot succeed.
+        let p = platform();
+        p.on("https://", 403, r#"{"detail":"Invalid or expired token"}"#);
+        block_on(ground_search(&p, &env(), &q(), TOKEN)).unwrap_err();
+        let e = block_on(ground_search(&p, &env(), &only, TOKEN)).unwrap_err();
+        assert_eq!(e.status, 503);
+        assert_eq!(fetches(&p), 1);
     }
 
     #[test]
@@ -793,6 +877,39 @@ mod tests {
     }
 
     // ground() with Ground in Mongo configured
+
+    #[test]
+    fn ground_waits_as_long_as_the_answer_needs_it() {
+        for (own_information, extractive, want) in [
+            (true, false, GROUND_ONLY_TIMEOUT_MS),
+            (false, true, GROUND_ONLY_TIMEOUT_MS),
+            (false, false, GROUND_TIMEOUT_MS),
+        ] {
+            let p = platform();
+            p.on(
+                "https://",
+                200,
+                r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+            );
+            let decision = ScopeResolution {
+                without_own_information: own_information,
+                ..cloud()
+            };
+            block_on(ground(
+                &p,
+                &env(),
+                |_| async { Err("Core must not be asked".to_owned()) },
+                &equal(),
+                "e-1",
+                &decision,
+                Some("en"),
+                Some(TOKEN),
+                extractive,
+            ))
+            .unwrap();
+            assert_eq!(p.requests.borrow()[0].timeout_ms, Some(want));
+        }
+    }
 
     #[test]
     fn an_api_key_caller_never_reaches_the_nyuchi_api() {
@@ -819,6 +936,7 @@ mod tests {
             &cloud(),
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         assert!(p
@@ -851,6 +969,7 @@ mod tests {
             &cloud(),
             Some("en"),
             Some(TOKEN),
+            false,
         ))
         .unwrap();
         assert!(r.hit);
@@ -882,6 +1001,7 @@ mod tests {
             &cloud(),
             Some("en"),
             Some(TOKEN),
+            false,
         ))
         .unwrap();
         assert!(!r.hit);

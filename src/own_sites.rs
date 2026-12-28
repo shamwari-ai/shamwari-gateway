@@ -1250,6 +1250,7 @@ pub(crate) mod tests {
             &cloud,
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         assert!(r.hit);
@@ -1279,6 +1280,7 @@ pub(crate) mod tests {
             &personal,
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         assert!(p
@@ -1305,6 +1307,7 @@ pub(crate) mod tests {
             &mind,
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         block_on(ground(
@@ -1316,6 +1319,7 @@ pub(crate) mod tests {
             &community,
             Some("en"),
             None,
+            false,
         ))
         .unwrap();
         assert_eq!(p.requests.borrow().len(), 2);
@@ -1345,6 +1349,7 @@ pub(crate) mod tests {
                 &cloud,
                 Some("en"),
                 None,
+                false,
             ))
             .unwrap();
             assert!(

@@ -179,6 +179,8 @@ pub async fn ground<P, F, Fut>(
     decision: &ScopeResolution,
     language: Option<&str>,
     person_token: Option<&str>,
+    // The caller will answer from Ground alone, so it is worth waiting for.
+    extractive: bool,
 ) -> Result<GroundResult, ScopeRefusal>
 where
     P: Platform,
@@ -278,6 +280,10 @@ where
             destination: destination.as_str().to_owned(),
             language: language.map(str::to_owned),
             top_k,
+            // No model may answer these, so Ground is the whole answer.
+            ground_only: extractive
+                || decision.without_own_information
+                || destination == Destination::Mind,
         };
         let res = if servers_ground_configured(cfg) {
             servers_ground_search(p, cfg, &q)
@@ -450,6 +456,7 @@ mod tests {
             d,
             Some("sn"),
             None,
+            false,
         ))
     }
 
@@ -762,6 +769,7 @@ mod tests {
             &d,
             None,
             None,
+            false,
         ))
         .unwrap();
         assert_eq!(r, GroundResult::ungrounded(false, false));
@@ -795,6 +803,7 @@ mod tests {
             &d,
             None,
             None,
+            false,
         ))
         .unwrap();
         assert_eq!(core.seen.borrow()[0]["query"], "second");
@@ -841,6 +850,7 @@ mod tests {
             &d,
             None,
             Some("tok.en"),
+            false,
         ))
         .unwrap();
         assert!(r.unavailable);
