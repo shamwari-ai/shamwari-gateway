@@ -232,6 +232,8 @@ fn config_from(env: &Env) -> Config {
         cf_gateway_id: b("CF_GATEWAY_ID"),
         cf_route_name: b("CF_ROUTE_NAME"),
         core_url: b("CORE_URL"),
+        core_binding: b("CORE_TRANSPORT").as_deref() == Some("service")
+            || env.service(crate::core::CORE_BINDING).is_ok(),
         shamwari_core_token: b("SHAMWARI_CORE_TOKEN"),
         own_sites: b("OWN_SITES"),
         nyuchi_api_url: b("NYUCHI_API_URL"),

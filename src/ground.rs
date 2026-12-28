@@ -256,7 +256,12 @@ where
         body.insert("scope".into(), json!(scope.as_str()));
         body.insert("destination".into(), json!(destination.as_str()));
         body.insert("language".into(), json!(language));
-        body.insert("top_k".into(), js::number_json(top_k));
+        // The private Rust Core's strict wire contract defaults only when
+        // top_k is absent. Retain the legacy JSON null behavior on its old
+        // path; an explicitly malformed setting still fails closed.
+        if !cfg.core_binding || cfg.ground_top_k.is_some() {
+            body.insert("top_k".into(), js::number_json(top_k));
+        }
         // Core decides again from the same facts and may refuse (its checks
         // are authoritative; scope.rs is the fast path). The Nyuchi API takes
         // neither field: ground_search leaves them out.
@@ -279,7 +284,12 @@ where
             language: language.map(str::to_owned),
             top_k,
         };
-        let res = if servers_ground_configured(cfg) {
+        // Once the private Core transport is selected, independent Core
+        // admission is authoritative. Neither healthy legacy data route may
+        // bypass it, and a failed service binding must not fall back.
+        let res = if cfg.core_binding {
+            core_search(Value::Object(body)).await
+        } else if servers_ground_configured(cfg) {
             servers_ground_search(p, cfg, &q)
                 .await
                 .map_err(|e| e.to_string())

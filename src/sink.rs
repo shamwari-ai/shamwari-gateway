@@ -515,26 +515,26 @@ async fn send<P: Platform>(
             }
         }
         let body = json!({ "database": database, "collections": collections });
-        let res = p
-            .fetch(HttpRequest {
-                method: "POST".into(),
-                url: format!("{}/sink/bulk", cfg.core_url.as_deref().unwrap_or_default()),
-                headers: vec![
-                    ("Content-Type".into(), "application/json".into()),
-                    (
-                        "Authorization".into(),
-                        format!(
-                            "Bearer {}",
-                            cfg.shamwari_core_token.as_deref().unwrap_or_default()
-                        ),
+        let origin = crate::core::core_origin(cfg).ok_or("CORE_URL is not set")?;
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: format!("{origin}/sink/bulk"),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                (
+                    "Authorization".into(),
+                    format!(
+                        "Bearer {}",
+                        cfg.shamwari_core_token.as_deref().unwrap_or_default()
                     ),
-                ],
-                body: Some(body.to_string()),
-                // A Core that accepts the connection and never answers must not
-                // hold the queue consumer: cut off, the batch is retried later.
-                timeout_ms: Some(SINK_TIMEOUT_MS),
-            })
-            .await?;
+                ),
+            ],
+            body: Some(body.to_string()),
+            // A Core that accepts the connection and never answers must not
+            // hold the queue consumer: cut off, the batch is retried later.
+            timeout_ms: Some(SINK_TIMEOUT_MS),
+        };
+        let res = crate::core::core_fetch(p, cfg, req).await?;
 
         if res.ok() {
             acked.extend(part.iter().copied());
@@ -845,6 +845,41 @@ mod tests {
         let body: Value = serde_json::from_str(reqs[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["database"], "shamwari");
         assert_eq!(body["collections"]["conversations"][0]["requestId"], "r1");
+    }
+
+    #[test]
+    fn private_sink_uses_binding_and_retries_without_public_fallback() {
+        let p = FakePlatform::new();
+        p.on("https://legacy.example/", 200, "{}");
+        let cfg = Config {
+            core_binding: true,
+            core_url: Some("https://legacy.example".into()),
+            ..cfg()
+        };
+        let out = block_on(drain(&p, &cfg, &docs(&["r1"])));
+        assert!(out.acked.is_empty());
+        assert!(out.error.is_some());
+        assert_eq!(
+            *p.services.borrow(),
+            vec![crate::core::CORE_BINDING.to_owned()]
+        );
+        assert_eq!(p.requests.borrow().len(), 1);
+        assert_eq!(p.requests.borrow()[0].url, "https://core.invalid/sink/bulk");
+
+        let p = FakePlatform::new();
+        p.on("https://core.invalid/", 200, "{}");
+        let cfg = Config {
+            core_url: None,
+            ..cfg
+        };
+        let out = block_on(drain(&p, &cfg, &docs(&["r1"])));
+        assert_eq!(out.acked, vec![0]);
+        assert!(out.error.is_none());
+        assert_eq!(
+            *p.services.borrow(),
+            vec![crate::core::CORE_BINDING.to_owned()]
+        );
+        assert_eq!(p.requests.borrow()[0].timeout_ms, Some(SINK_TIMEOUT_MS));
     }
 
     // The documents, and Rule 2 on them.

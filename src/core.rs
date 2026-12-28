@@ -1,15 +1,40 @@
 //! Port of `shamwari/gateway/src/core.ts`: the client for Shamwari Core, the
-//! service that owns MongoDB.
+//! service responsible for authoritative scope and data access.
 //!
-//! The Worker holds no database credentials. Core runs on Nyuchi
-//! infrastructure, which is also why scope enforcement lives there: it needs
-//! to be somewhere Cloudflare cannot see.
+//! The gateway holds no database credentials. Core independently enforces
+//! scope, whether reached through a private service binding or the legacy origin.
 
 use crate::config::Config;
-use crate::platform::{HttpRequest, Platform};
+use crate::platform::{HttpRequest, HttpResponse, Platform};
 use serde_json::Value;
 use std::cell::Cell;
 use std::fmt;
+
+/// Private service binding. The synthetic URL carries only the path and query.
+pub const CORE_BINDING: &str = "CORE";
+const CORE_BINDING_ORIGIN: &str = "https://core.invalid";
+
+pub(crate) fn core_origin(cfg: &Config) -> Option<&str> {
+    if cfg.core_binding {
+        Some(CORE_BINDING_ORIGIN)
+    } else {
+        cfg.get(&cfg.core_url)
+    }
+}
+
+/// Share transport selection between synchronous requests and the queue sink.
+/// A failed or missing private binding must never fall back to public HTTPS.
+pub(crate) async fn core_fetch<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    req: HttpRequest,
+) -> Result<HttpResponse, String> {
+    if cfg.core_binding {
+        p.fetch_service(CORE_BINDING, req).await
+    } else {
+        p.fetch(req).await
+    }
+}
 
 /// How long a Core call may take before it counts as down. Without a limit a
 /// Core that accepts the connection and then hangs would hold every chat
@@ -116,6 +141,8 @@ pub async fn core<P: Platform>(
             detail: "core_unavailable: skipped while the breaker is open".into(),
         }));
     }
+    let origin =
+        core_origin(cfg).ok_or_else(|| CoreFailure::Threw("CORE_URL is not set".into()))?;
     let body = body.filter(|b| truthy(b));
     let mut headers = vec![(
         "Authorization".to_owned(),
@@ -129,12 +156,12 @@ pub async fn core<P: Platform>(
     }
     let req = HttpRequest {
         method: method.unwrap_or("GET").to_owned(),
-        url: format!("{}{path}", cfg.core_url.as_deref().unwrap_or_default()),
+        url: format!("{origin}{path}"),
         headers,
         body: body.map(Value::to_string),
         timeout_ms: Some(CORE_TIMEOUT_MS),
     };
-    let res = match p.fetch(req).await {
+    let res = match core_fetch(p, cfg, req).await {
         Ok(r) => r,
         Err(e) => {
             set_down_until(p.now_ms() + CORE_COOLDOWN_MS);
@@ -190,6 +217,46 @@ mod tests {
     fn call(p: &FakePlatform, path: &str, body: Option<&Value>) -> Result<Value, CoreFailure> {
         let method = body.map(|_| "POST");
         block_on(core(p, &cfg(), path, method, body))
+    }
+
+    #[test]
+    fn private_core_binding_needs_no_public_url() {
+        reset_core_breaker();
+        let p = FakePlatform::new();
+        p.on("https://core.invalid/", 200, r#"{"ok":true}"#);
+        let cfg = Config {
+            core_url: None,
+            core_binding: true,
+            ..cfg()
+        };
+        let body = json!({"q": "x"});
+        assert_eq!(
+            block_on(core(&p, &cfg, "/ground/search", Some("POST"), Some(&body))).unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(*p.services.borrow(), vec![CORE_BINDING.to_owned()]);
+        let reqs = p.requests.borrow();
+        assert_eq!(reqs[0].url, "https://core.invalid/ground/search");
+        assert_eq!(reqs[0].timeout_ms, Some(CORE_TIMEOUT_MS));
+        assert_eq!(reqs[0].headers[0].1, "Bearer t");
+        assert_eq!(reqs[0].body.as_deref(), Some(r#"{"q":"x"}"#));
+    }
+
+    #[test]
+    fn binding_failure_does_not_send_a_request_to_legacy_origin() {
+        reset_core_breaker();
+        let p = FakePlatform::new();
+        p.on("https://legacy.example/", 200, "{}");
+        let cfg = Config {
+            core_url: Some("https://legacy.example".into()),
+            core_binding: true,
+            ..cfg()
+        };
+        assert!(block_on(core(&p, &cfg, "/health", None, None)).is_err());
+        assert!(core_down(p.now_ms()));
+        assert_eq!(*p.services.borrow(), vec![CORE_BINDING.to_owned()]);
+        assert_eq!(p.requests.borrow().len(), 1);
+        assert_eq!(p.requests.borrow()[0].url, "https://core.invalid/health");
     }
 
     // core-breaker.test.ts

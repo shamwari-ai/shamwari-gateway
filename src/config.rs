@@ -8,6 +8,8 @@ pub struct Config {
     pub cf_gateway_id: Option<String>,
     pub cf_route_name: Option<String>,
     pub core_url: Option<String>,
+    /// Use the private `CORE` service binding exclusively, without URL fallback.
+    pub core_binding: bool,
     /// Secret.
     pub shamwari_core_token: Option<String>,
     pub own_sites: Option<String>,

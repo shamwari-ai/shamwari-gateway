@@ -229,8 +229,8 @@ async fn core_call<P: Platform>(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, CoreFailure> {
-    // TypeScript would fetch `undefined/...`, which throws before any request.
-    if cfg.core_url.is_none() {
+    // A private service binding does not require a public Core URL.
+    if crate::core::core_origin(cfg).is_none() {
         return Err(CoreFailure::Other("CORE_URL is not set".into()));
     }
     crate::core::core(p, cfg, path, Some(method), body)
@@ -653,6 +653,22 @@ mod tests {
         assert_eq!(
             body,
             json!({ "key_prefix": "sk_shamwari_", "key_hash": sha256_hex(RAW) })
+        );
+    }
+
+    #[test]
+    fn verifies_keys_over_private_core_without_a_public_url() {
+        let p = Rec::new();
+        p.on("https://core.invalid/auth/verify", 200, &good().to_string());
+        let cfg = Config {
+            core_binding: true,
+            core_url: None,
+            ..base()
+        };
+        assert!(matches!(auth(&p, &cfg), AuthResult::Ok(_)));
+        assert_eq!(
+            *p.services.borrow(),
+            vec![crate::core::CORE_BINDING.to_owned()]
         );
     }
 
