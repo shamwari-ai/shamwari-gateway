@@ -312,6 +312,7 @@ async fn ground_for<P: Platform>(
     req: &Req,
     a: &Admitted,
     language: Option<&str>,
+    extractive: bool,
 ) -> Result<GroundResult, String> {
     let person_token = person_session_token(req, &a.auth);
     ground(
@@ -323,6 +324,7 @@ async fn ground_for<P: Platform>(
         &a.decision,
         language,
         person_token.as_deref(),
+        extractive,
     )
     .await
     .map_err(|e| e.to_string())
@@ -351,7 +353,7 @@ pub async fn handle_ground_context<P: Platform>(p: &P, cfg: &Config, req: &Req) 
     let request_id = random_uuid(p);
     let started = p.now_ms();
     let language = language_of(&a.messages);
-    let g = ground_for(p, cfg, req, &a, language).await?;
+    let g = ground_for(p, cfg, req, &a, language, false).await?;
     let latency_ms = p.now_ms().saturating_sub(started);
 
     // Metered, but no conversation document. The gateway never sees the
@@ -708,7 +710,7 @@ impl<P: Platform> Chat<'_, P> {
         let started = p.now_ms();
         let language = language_of(&a.messages);
 
-        let g = ground_for(p, cfg, self.req, a, language).await?;
+        let g = ground_for(p, cfg, self.req, a, language, self.extractive_mode).await?;
         let rung = Rung {
             auth: &a.auth,
             decision: &a.decision,
