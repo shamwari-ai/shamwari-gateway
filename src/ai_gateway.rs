@@ -294,7 +294,17 @@ pub async fn via_gateway<P: Platform>(
     // RULE 1, where the call is made. Outside the fallible part: a refusal is
     // a bug in a caller, and must not be swallowed as "the gateway is unavailable".
     provider_scope(meta.scope)?;
-    let failure = match attempt(p, cfg, target, messages, meta, skip_cache, max_tokens).await {
+    let failure = match attempt(
+        p,
+        cfg,
+        target,
+        messages,
+        meta,
+        GatewayRoute::Dynamic { skip_cache },
+        max_tokens,
+    )
+    .await
+    {
         Ok(out) => return Ok(Some(out)),
         Err(f) => f,
     };
@@ -304,13 +314,19 @@ pub async fn via_gateway<P: Platform>(
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+enum GatewayRoute {
+    Dynamic { skip_cache: bool },
+    Exact,
+}
+
 async fn attempt<P: Platform>(
     p: &P,
     cfg: &Config,
     target: &Target,
     messages: &[Message],
     meta: &RequestMetadata,
-    skip_cache: bool,
+    route: GatewayRoute,
     max_tokens: u32,
 ) -> Result<InferenceResult, StepFailure> {
     let threw = |e: String| {
@@ -325,17 +341,46 @@ async fn attempt<P: Platform>(
         Ok(None) => return Err(threw(format!("{CF_AIG_TOKEN} has no value"))),
         Err(e) => return Err(threw(e)),
     };
-    let req = gateway_request(cfg, &token, messages, meta, skip_cache, max_tokens);
+    let skip_cache = match route {
+        GatewayRoute::Dynamic { skip_cache } => skip_cache,
+        GatewayRoute::Exact => true,
+    };
+    let mut req = gateway_request(cfg, &token, messages, meta, skip_cache, max_tokens);
+    if matches!(route, GatewayRoute::Exact) {
+        // Use AI Gateway's provider/model selector, not a dynamic route that
+        // can change models. Keep the gateway auth, policy and observability.
+        let mut body: Value = serde_json::from_str(req.body.as_deref().unwrap_or_default())
+            .map_err(|e| threw(e.to_string()))?;
+        body["model"] = json!(format!("{}/{}", target.provider, target.model));
+        req.body = Some(body.to_string());
+    }
     let res = p.fetch(req).await.map_err(threw)?;
     if res.ok() {
         let j: Value = serde_json::from_str(&res.body).map_err(|e| threw(e.to_string()))?;
+        let reported_model = res.header("cf-aig-model").or_else(|| {
+            matches!(route, GatewayRoute::Exact)
+                .then(|| j.get("model").and_then(Value::as_str))
+                .flatten()
+        });
+        let normalized_model = reported_model.map(|model| match route {
+            GatewayRoute::Exact => model.strip_prefix("workers-ai/").unwrap_or(model),
+            GatewayRoute::Dynamic { .. } => model,
+        });
         let out = parse(
             &j,
             res.header("cf-aig-provider"),
-            res.header("cf-aig-model"),
+            normalized_model,
             target,
             res.header("cf-aig-cache-status") == Some("HIT"),
         );
+        if matches!(route, GatewayRoute::Exact) && out.substituted {
+            return Err(StepFailure {
+                step: FailureStep::AiGateway,
+                status: Some(res.status),
+                code: Some(json!("model_substitution")),
+                message: "the gateway returned a different model than requested".into(),
+            });
+        }
         // A 200 with no text is not an answer. Treated as a failure so the
         // next rung engages, and so a blank is never stored as a teacher output.
         if !out.text.trim().is_empty() {
@@ -425,6 +470,34 @@ pub async fn via_workers_ai<P: Platform>(
         substituted: true,
         path: InferencePath::WorkersAi,
         finish_reason: "stop".into(),
+    })
+}
+
+/// Exact user choice never enters the dynamic route or falls back to a
+/// different model, even when a successful response identifies a substitute.
+pub async fn infer_exact<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    target: &Target,
+    messages: &[Message],
+    meta: &RequestMetadata,
+    max_tokens: u32,
+) -> Result<InferenceResult, InferError> {
+    provider_scope(meta.scope).map_err(InferError::ScopeRefusal)?;
+    attempt(
+        p,
+        cfg,
+        target,
+        messages,
+        meta,
+        GatewayRoute::Exact,
+        max_tokens,
+    )
+    .await
+    .map_err(|failure| {
+        InferError::Failed(InferenceFailed {
+            failures: vec![failure],
+        })
     })
 }
 

@@ -30,7 +30,7 @@
 //! request, handed to [`ground`] for the Nyuchi API, and never logged, cached
 //! or stored.
 
-use crate::ai_gateway::{infer, InferError, RequestMetadata};
+use crate::ai_gateway::{infer, infer_exact, InferError, RequestMetadata};
 use crate::auth::{auth_failure, authenticate, js_truthy, person_session_token, AuthResult};
 use crate::channels::{handle_channel, sms::SMS, ussd::USSD, ChannelAdapter, ChannelText};
 use crate::config::Config;
@@ -45,7 +45,7 @@ use crate::idempotency::{self as idem, Begin, StoredResponse};
 use crate::keys::{permitted_scopes, usage_meter};
 use crate::lang::detect_language;
 use crate::model_router::{
-    apply_reach, is_reach, policy, route, Reach, DEFAULT_MAX_OUTPUT_TOKENS, REACHES,
+    apply_reach, is_reach, policy, route, Reach, Target, DEFAULT_MAX_OUTPUT_TOKENS, REACHES,
 };
 use crate::personal::{
     needs_own_information, OWN_INFORMATION_CODE, OWN_INFORMATION_NOTICE,
@@ -573,6 +573,54 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled
         },
     };
 
+    // An explicit model is only accepted if discoverable in this deployment.
+    // Preserve the legacy "shamwari" selector (and omitted/null automatic).
+    let direct = match a.body.get("model") {
+        None | Some(Value::Null) => None,
+        Some(v)
+            if v.as_str()
+                .is_some_and(|id| id == "shamwari" || policy().alias(id).is_some()) =>
+        {
+            None
+        }
+        Some(v) => match v
+            .as_str()
+            .and_then(|id| crate::models::direct_target(cfg, id))
+        {
+            Some(target) => Some(target),
+            None => {
+                return Ok(Resp::json(
+                    &json!({
+                        "error": "invalid_model",
+                        "message": "Select a model from GET /v1/models",
+                    }),
+                    400,
+                ))
+            }
+        },
+    };
+    if direct
+        .as_ref()
+        .is_some_and(|target| apply_reach(target.clone(), reach, cfg).clamped)
+    {
+        return Ok(Resp::json(
+            &json!({
+                "error": "model_not_available_for_reach",
+                "message": "The requested model exceeds this channel's tier limit",
+            }),
+            400,
+        ));
+    }
+    if direct.is_some() && extractive_mode {
+        return Ok(Resp::json(
+            &json!({
+                "error": "invalid_model_mode",
+                "message": "An exact model cannot be used in extractive mode",
+            }),
+            400,
+        ));
+    }
+
     let format = match a.body.get("format") {
         None => None,
         Some(v) => match is_format(v) {
@@ -603,6 +651,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled
         a: &a,
         skills,
         extractive_mode,
+        direct,
         reach,
         format,
     };
@@ -684,6 +733,7 @@ struct Chat<'a, P> {
     a: &'a Admitted,
     skills: &'a [AppliedSkill],
     extractive_mode: bool,
+    direct: Option<Target>,
     reach: Option<Reach>,
     format: Option<Format>,
 }
@@ -750,6 +800,15 @@ impl<P: Platform> Chat<'_, P> {
         // (extractive_response). ground() already skipped the edge embedding
         // for the same reason. Core saying yes counts too.
         if a.decision.without_own_information || g.core_needs_own_information {
+            if self.direct.is_some() {
+                return Ok(Resp::json(
+                    &json!({
+                        "error": "scope_requires_local_inference",
+                        "message": "This request needs personal information and cannot use a cloud model",
+                    }),
+                    409,
+                ));
+            }
             if g.unavailable {
                 return Ok(ground_unavailable(
                     json!({ "error": "ground_unavailable", "retry": true }),
@@ -759,7 +818,13 @@ impl<P: Platform> Chat<'_, P> {
         }
 
         let requested = a.body.get("model").and_then(Value::as_str);
-        let routed = apply_reach(route(&a.messages, requested, cfg), self.reach, cfg);
+        let routed = apply_reach(
+            self.direct
+                .clone()
+                .unwrap_or_else(|| route(&a.messages, requested, cfg)),
+            self.reach,
+            cfg,
+        );
         let target = &routed.target;
         let mut to_model = vec![Message {
             role: Role::System,
@@ -785,7 +850,12 @@ impl<P: Platform> Chat<'_, P> {
             request_id: request_id.clone(),
         };
 
-        let result = match infer(p, cfg, target, &to_model, &meta, max_tokens).await {
+        let inference = if self.direct.is_some() {
+            infer_exact(p, cfg, target, &to_model, &meta, max_tokens).await
+        } else {
+            infer(p, cfg, target, &to_model, &meta, max_tokens).await
+        };
+        let result = match inference {
             Ok(r) => r,
             Err(e) => {
                 // Every inference path failed. With a Ground hit there is
@@ -793,7 +863,9 @@ impl<P: Platform> Chat<'_, P> {
                 // honest to say, so the failure stands, as a 503 the caller
                 // can retry (with when), not a 500: nothing is wrong with the
                 // request, the models are just not answering.
-                if !g.hit {
+                if !g.hit || self.direct.is_some() {
+                    // Exact choice is a promise: no extractive degradation on
+                    // provider failure, even if there is a Ground hit.
                     // Say WHY, all the way to the app: each step's reason
                     // (cleaned, failure.rs) and the request id that finds this
                     // in the logs.
@@ -915,7 +987,7 @@ impl<P: Platform> Chat<'_, P> {
         Ok(Resp::json(
             &json!({
                 "id": request_id,
-                "model": format!("shamwari-{tier}"),
+                "model": if self.direct.is_some() { result.model.clone() } else { format!("shamwari-{tier}") },
                 "choices": [{
                     "index": 0,
                     "message": { "role": "assistant", "content": result.text },

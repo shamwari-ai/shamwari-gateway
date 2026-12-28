@@ -2,10 +2,11 @@
 //! caller may put in `model`, in the shape of OpenAI's model list, so
 //! OpenAI-compatible clients can discover them.
 //!
-//! Derived, never listed by hand. The ids are the aliases the router honours
+//! The automatic ids are the aliases the router honours
 //! (`routing-policy.json` `model_aliases`), and a tier is offered only when
 //! [`targets`] has a model configured for it and that model is open weight.
-//! So the list cannot drift from routing, and premium (unconfigured, and
+//! The direct catalogue is deployment-opt-in and shared with exact routing.
+//! Premium aliases (unconfigured, and
 //! restricted by Rule 2) can never appear here, even if an alias for it is
 //! added to the policy file.
 //!
@@ -19,7 +20,8 @@
 
 use crate::config::Config;
 use crate::http::Resp;
-use crate::model_router::{policy, targets, RoutingPolicy};
+use crate::model_router::{policy, targets, RoutingPolicy, Target};
+use crate::provenance::resolve_license_class;
 use crate::types::{LicenseClass, Tier};
 use serde_json::{json, Value};
 
@@ -51,12 +53,57 @@ pub fn public_model_ids_in(policy: &RoutingPolicy, cfg: &Config) -> Vec<String> 
     ids
 }
 
-/// `{ object: "list", data: [{ id, object: "model", owned_by: "shamwari" }] }`.
+/// Audited text model IDs, provider and labels; deployment explicitly opts in.
+const NATIVE_CHAT: &[(&str, &str)] = &[
+    ("@cf/qwen/qwen3.8-27b", "Qwen 3.8 27B"),
+    (
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        "DeepSeek V4.1 Flash",
+    ),
+    ("@cf/zai-org/glm-5.3", "GLM 5.3"),
+];
+
+fn direct_models(cfg: &Config) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+    NATIVE_CHAT.iter().copied().filter(|(id, _)| {
+        cfg.direct_chat_models
+            .as_deref()
+            .is_some_and(|enabled| enabled.split(',').any(|entry| entry.trim() == *id))
+    })
+}
+
+pub fn direct_target(cfg: &Config, id: &str) -> Option<Target> {
+    direct_models(cfg)
+        .find(|(candidate, _)| *candidate == id)
+        .map(|(id, _)| Target {
+            // Exact models cannot escape the standard reach ceiling.
+            tier: Tier::Standard,
+            provider: "workers-ai".into(),
+            model: id.into(),
+            // Do not assume permission to train on a new provider/model.
+            license_class: resolve_license_class("workers-ai", id),
+        })
+}
+
+/// The OpenAI list shape with additive capability metadata.
 pub fn model_list(cfg: &Config) -> Value {
-    let data: Vec<Value> = public_model_ids(cfg)
+    let mut data: Vec<Value> = public_model_ids(cfg)
         .into_iter()
-        .map(|id| json!({ "id": id, "object": "model", "owned_by": "shamwari" }))
+        .map(|id| {
+            let name = if id == "shamwari-economy" {
+                "Economy"
+            } else {
+                "Standard"
+            };
+            json!({ "id": id, "object": "model", "owned_by": "shamwari", "display_name": name,
+                "kind": "automatic", "provider": "shamwari", "capabilities": ["chat"] })
+        })
         .collect();
+    data.extend(direct_models(cfg).map(|(id, name)| {
+        json!({
+            "id": id, "object": "model", "owned_by": "workers-ai", "display_name": name,
+            "kind": "model", "provider": "workers-ai", "capabilities": ["chat"],
+        })
+    }));
     json!({ "object": "list", "data": data })
 }
 
@@ -153,11 +200,35 @@ mod tests {
         let list = model_list(&cfg());
         assert_eq!(list["object"], "list");
         for m in list["data"].as_array().unwrap() {
-            assert_eq!(
-                *m,
-                json!({ "id": m["id"], "object": "model", "owned_by": "shamwari" })
-            );
+            assert_eq!(m["object"], "model");
+            assert_eq!(m["owned_by"], "shamwari");
+            assert_eq!(m["kind"], "automatic");
+            assert_eq!(m["capabilities"], json!(["chat"]));
+            assert!(m["display_name"].is_string());
         }
+    }
+
+    #[test]
+    fn direct_catalog_and_targets_share_the_explicit_allowlist() {
+        let c = Config {
+            direct_chat_models: Some("@cf/qwen/qwen3.8-27b, @cf/qwen/qwen3.8-27b, arbitrary, @cf/black-forest-labs/flux-2-klein-4b".into()),
+            ..cfg()
+        };
+        let list = model_list(&c);
+        let data = list["data"].as_array().unwrap();
+        let direct: Vec<_> = data.iter().filter(|m| m["kind"] == "model").collect();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0]["id"], "@cf/qwen/qwen3.8-27b");
+        assert_eq!(direct[0]["capabilities"], json!(["chat"]));
+        assert_eq!(
+            direct_target(&c, "@cf/qwen/qwen3.8-27b")
+                .unwrap()
+                .license_class,
+            LicenseClass::Restricted
+        );
+        assert!(direct_target(&c, "arbitrary").is_none());
+        assert!(direct_target(&c, "@cf/black-forest-labs/flux-2-klein-4b").is_none());
+        assert!(direct_target(&cfg(), "@cf/qwen/qwen3.8-27b").is_none());
     }
 
     #[test]
