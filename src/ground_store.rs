@@ -520,6 +520,114 @@ mod tests {
     }
 
     #[test]
+    fn private_core_ground_takes_precedence_over_both_legacy_paths() {
+        for cfg in [
+            Config {
+                core_binding: true,
+                ..servers_env()
+            },
+            Config {
+                core_binding: true,
+                ..env()
+            },
+        ] {
+            let p = platform();
+            crate::core::reset_core_breaker();
+            // The legacy API paths are deliberately healthy: do not let a
+            // direct successful answer bypass independent Core admission.
+            p.on(
+                "https://core.invalid/",
+                200,
+                r#"{"scope":"platform","hit":false,"chunks":[],"needs_own_information":false}"#,
+            );
+            p.on(
+                "https://",
+                200,
+                r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+            );
+            block_on(ground(
+                &p,
+                &cfg,
+                |b| crate::core::core_json(&p, &cfg, "/ground/search", b),
+                &equal(),
+                "e-1",
+                &cloud(),
+                Some("en"),
+                Some(TOKEN),
+            ))
+            .unwrap();
+            assert_eq!(*p.services.borrow(), vec!["CORE".to_owned()]);
+            assert_eq!(fetches(&p), 1);
+            let req = p.requests.borrow()[0].clone();
+            assert_eq!(req.url, "https://core.invalid/ground/search");
+            let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["granted_scopes"], json!(["platform"]));
+            assert_eq!(body["needs_own_information"], false);
+            assert!(req.headers.iter().all(|(_, v)| !v.contains(TOKEN)));
+        }
+    }
+
+    #[test]
+    fn private_core_omits_unconfigured_top_k_for_its_strict_wire_contract() {
+        let p = platform();
+        crate::core::reset_core_breaker();
+        p.on(
+            "https://core.invalid/",
+            200,
+            r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+        );
+        let cfg = Config {
+            core_binding: true,
+            ground_top_k: None,
+            ..servers_env()
+        };
+        block_on(ground(
+            &p,
+            &cfg,
+            |b| crate::core::core_json(&p, &cfg, "/ground/search", b),
+            &equal(),
+            "e-1",
+            &cloud(),
+            Some("en"),
+            Some(TOKEN),
+        ))
+        .unwrap();
+        let body: Value =
+            serde_json::from_str(p.requests.borrow()[0].body.as_deref().unwrap()).unwrap();
+        assert!(body.get("top_k").is_none());
+    }
+
+    #[test]
+    fn private_core_ground_failure_never_falls_back_to_direct_data_api() {
+        let p = platform();
+        crate::core::reset_core_breaker();
+        p.on("https://core.invalid/", 503, "down");
+        p.on(
+            "https://",
+            200,
+            r#"{"scope":"platform","hit":false,"chunks":[]}"#,
+        );
+        let cfg = Config {
+            core_binding: true,
+            ..servers_env()
+        };
+        let result = block_on(ground(
+            &p,
+            &cfg,
+            |b| crate::core::core_json(&p, &cfg, "/ground/search", b),
+            &equal(),
+            "e-1",
+            &cloud(),
+            Some("en"),
+            Some(TOKEN),
+        ))
+        .unwrap();
+        assert!(result.unavailable);
+        assert_eq!(*p.services.borrow(), vec!["CORE".to_owned()]);
+        assert_eq!(fetches(&p), 1);
+    }
+
+    #[test]
     fn a_signed_in_persons_token_never_reaches_the_servers_api() {
         let p = platform();
         p.on(
