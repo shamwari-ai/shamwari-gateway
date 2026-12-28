@@ -34,6 +34,8 @@ pub struct Config {
     pub auth_cache_ttl: Option<String>,
     pub economy_model: Option<String>,
     pub standard_model: Option<String>,
+    /// Comma-separated audited Workers AI model IDs enabled for exact selection.
+    pub direct_chat_models: Option<String>,
     pub surface: Option<String>,
     pub mind_available: Option<String>,
     /// Secret.

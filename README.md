@@ -92,3 +92,26 @@ Licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-
 
 © Bundu Foundation. Shamwari is Bundu Foundation IP, sold commercially under
 Nyuchi Africa.
+
+### Exact native model selection
+
+`GET /v1/models` retains the OpenAI list shape and adds
+`display_name`, `kind`, `provider` and `capabilities` per model.
+The existing tier aliases retain their routing and degradation semantics.
+Omit `model` (or use the legacy `shamwari` selector) for automatic routing.
+
+Set `DIRECT_CHAT_MODELS` to a reviewed comma-separated subset of
+`@cf/qwen/qwen3.8-27b`, `@cf/deepseek-ai/deepseek-v4.1-flash-1214`, and
+`@cf/zai-org/glm-5.3` only after the deployed account can serve them through
+the AI Gateway. By default the exact catalogue is empty. Configured
+IDs are returned by the model list and accepted as exact `model` values
+in chat; unknown IDs return 400, an exact model above the channel reach
+ceiling returns 400, and a failed or substituted exact inference returns
+503 without trying another model. Personal scope remains local-only.
+
+Exact requests use the existing AI Gateway authenticated OpenAI-compatible
+integration and its provider/model selector rather than a dynamic route.
+New provider integrations should use Cloudflare's current AI REST API or
+AI binding: the legacy compatibility endpoint is deprecated for single-model
+calls but remains supported for existing integrations. Image generation and
+external providers are not advertised as available by this change.

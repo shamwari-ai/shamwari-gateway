@@ -89,3 +89,95 @@ fn carries_no_cors_headers() {
     assert_eq!(r.status, 200);
     assert_eq!(r.header("access-control-allow-origin"), None);
 }
+
+const QWEN: &str = "@cf/qwen/qwen3.8-27b";
+
+fn direct_world() -> World {
+    let mut cfg = env();
+    cfg.direct_chat_models = Some(QWEN.into());
+    World::with(cfg)
+}
+
+#[test]
+fn advertised_exact_model_routes_without_dynamic_route_or_substitution() {
+    let w = direct_world();
+    let r = get(&w, &[("authorization", &bearer())], "GET");
+    assert!(r.body.contains(QWEN));
+    let r = w.chat(
+        "What is the capital of Zimbabwe?",
+        json!({"model": QWEN, "reach": "r2"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body_json()["model"], QWEN);
+    assert_eq!(r.body_json()["shamwari"]["model_substituted"], false);
+    assert_eq!(w.completions().len(), 1);
+    assert_eq!(w.completions()[0].1["model"], format!("workers-ai/{QWEN}"));
+    assert_eq!(w.ai(), w.embeds());
+}
+
+#[test]
+fn unknown_and_unconfigured_models_are_rejected_before_any_model_call() {
+    let w = direct_world();
+    for id in [
+        "unknown/model",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        "@cf/black-forest-labs/flux-2-klein-4b",
+    ] {
+        let r = w.chat("Hello", json!({"model":id}));
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert_eq!(r.body_json()["error"], "invalid_model");
+    }
+    assert!(w.completions().is_empty());
+    assert_eq!(w.ai(), 0);
+    assert!(w.core().is_empty());
+}
+
+#[test]
+fn explicit_choice_is_not_clamped_and_never_degrades_on_failure() {
+    let w = direct_world();
+    let r = w.chat("Hello", json!({"model":QWEN, "reach":"r0"}));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.body_json()["error"], "model_not_available_for_reach");
+    assert!(w.completions().is_empty());
+    w.s.borrow_mut().gateway_fails = true;
+    let r = w.chat("What is the capital of Zimbabwe?", json!({"model": QWEN}));
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(r.body_json()["error"], "inference_unavailable");
+    assert_eq!(w.completions().len(), 1);
+    assert_eq!(w.ai(), w.embeds());
+    assert!(w.sink().is_empty());
+}
+
+#[test]
+fn upstream_substitute_is_not_returned_as_a_user_selected_model() {
+    let w = direct_world();
+    w.s.borrow_mut().served = Some(("workers-ai".into(), "@cf/zai-org/glm-5.3".into()));
+    let r = w.chat("What is the capital of Zimbabwe?", json!({"model": QWEN}));
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(w.ai(), w.embeds());
+    assert!(w.sink().is_empty());
+}
+
+#[test]
+fn exact_selection_does_not_bypass_personal_information_policy() {
+    let w = direct_world();
+    let r = w.chat("What is my salary?", json!({"model":QWEN}));
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body_json()["error"], "scope_requires_local_inference");
+    assert!(w.completions().is_empty());
+    assert_eq!(w.ai(), 0);
+}
+
+#[test]
+fn existing_automatic_aliases_keep_dynamic_routing() {
+    let w = direct_world();
+    for id in ["shamwari", "shamwari-economy", "shamwari-standard"] {
+        let r = w.chat("Hello", json!({"model":id}));
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    assert_eq!(w.completions().len(), 3);
+    assert!(w
+        .completions()
+        .iter()
+        .all(|(_, r)| r["model"] == "dynamic/shamwari"));
+}
