@@ -107,7 +107,8 @@ fn the_queue_handler_parks_a_poison_document_and_logs_identifiers_only() {
     assert_eq!(d.error, None);
     let mut acked = d.acked.clone();
     acked.sort();
-    assert_eq!(acked, [0, 1]);
+    assert_eq!(acked, [0]);
+    assert_eq!(d.retry, [1]);
     let logs = crate::failure::console::take().join("\n");
     assert!(logs.contains("sink parked a document"));
     assert!(logs.contains("requestId=bad"));

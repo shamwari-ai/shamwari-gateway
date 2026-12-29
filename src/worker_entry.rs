@@ -511,8 +511,9 @@ fn to_response(res: Resp) -> Result<Response> {
 }
 
 /// The `shamwari-sink` consumer (TypeScript `queue`): drain the batch into
-/// Core, acknowledge what was settled, and fail the batch on a transient
-/// error so the queue retries what is left (five times, then the DLQ).
+/// the Servers API, acknowledge what was stored, hand back what was refused,
+/// and fail the batch on a transient error so the queue retries what is left
+/// (five times, then the DLQ).
 ///
 /// Not bound in wrangler.toml until the cutover: a queue has one consumer,
 /// and until then it is the TypeScript Worker.
@@ -533,12 +534,11 @@ async fn queue(batch: MessageBatch<SinkMessage>, env: Env, _ctx: Context) -> Res
                 docs.push(doc);
                 index.push(i);
             }
-            // Core would refuse it as malformed (a permanent 400), and the
-            // TypeScript consumer parks such a document: acknowledged, with
-            // an identifier-free log line, never retried into the DLQ.
+            // Never dropped: after its retries it is in the DLQ, with the
+            // other refused records.
             None => {
                 console::error("sink parked a document: status=400 error=unreadable_message");
-                m.ack();
+                m.retry();
             }
         }
     }
@@ -546,6 +546,11 @@ async fn queue(batch: MessageBatch<SinkMessage>, env: Env, _ctx: Context) -> Res
     for i in &drained.acked {
         if let Some(m) = index.get(*i).and_then(|j| raw.get(*j)) {
             m.ack();
+        }
+    }
+    for i in &drained.retry {
+        if let Some(m) = index.get(*i).and_then(|j| raw.get(*j)) {
+            m.retry();
         }
     }
     match drained.error {
