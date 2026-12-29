@@ -1,282 +1,315 @@
-//! First-party MCP catalog, ported from the Shamwari gateway.
-//! Authentication and explicit allowlists are independent: a signed-in
-//! person receives only the tools assigned to that server. This module
-//! advertises capabilities; it never forwards arguments or credentials.
+//! Port of `shamwari/gateway/src/mcp.ts`: `/v1/mcp`, the gateway's side of
+//! plugins (shamwari-ai/shamwari#436).
+//!
+//! The plugins themselves are in a Worker of their own (`shamwari-plugins`):
+//! the list of servers and tools, the rate limit, and every call to a server.
+//! The gateway keeps three jobs, and they come before the call: who the caller
+//! is, the size of what they sent, and the check that tool arguments do not
+//! hold the person's own information (Rule 1). When the plugins Worker is
+//! down, `/v1/mcp` says so and nothing else stops.
 
-use crate::auth::{auth_failure, authenticate, AuthResult};
-use crate::config::Config;
-use crate::gateway::Handled;
+use crate::auth::person_session_token;
 use crate::http::{Req, Resp};
+use crate::modules::{from_module, unavailable};
+use crate::personal::needs_own_information;
 use crate::platform::Platform;
 use crate::types::AuthContext;
 use crate::workos::WORKOS_KEY_TYPE;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-struct Server {
-    id: &'static str,
-    name: &'static str,
-    summary: &'static str,
-    url: &'static str,
-    sign_in_required: bool,
-    public_tools: &'static [&'static str],
-    signed_in_tools: &'static [&'static str],
-}
+/// The service binding of the `shamwari-plugins` Worker (`wrangler.toml`).
+pub const PLUGINS_BINDING: &str = "PLUGINS";
+pub const MCP_MAX_BODY: usize = 32_768;
+/// A server has 8 seconds to answer the plugins Worker; this leaves room for
+/// that and the hop.
+const PLUGINS_TIMEOUT_MS: u32 = 10_000;
 
-const SERVERS: &[Server] = &[
-    Server {
-        id: "kweli",
-        name: "Kweli",
-        summary: "Businesses, places and verification on the Mukoko trust ladder.",
-        url: "https://kweli.mukoko.com/mcp",
-        sign_in_required: false,
-        public_tools: &[
-            "kweli_get_task_status",
-            "kweli_get_task_records",
-            "kweli_list_recent_places",
-            "kweli_compute_pluscode",
-            "kweli_overpass_lookup",
-            "kweli_resolve_hierarchy",
-            "kweli_list_geo_areas",
-            "kweli_search_places",
-            "kweli_get_place",
-            "kweli_get_organization",
-            "kweli_get_verification",
-            "kweli_get_open_stats",
-        ],
-        signed_in_tools: &[],
-    },
-    Server {
-        id: "news",
-        name: "Mukoko News",
-        summary: "Pan-African news: briefings, stories, sources and articles.",
-        url: "https://news.mukoko.com/mcp",
-        sign_in_required: false,
-        public_tools: &[
-            "news_get_briefing",
-            "news_track_story",
-            "news_get_location_news",
-            "news_compare_locations",
-            "news_get_source_view",
-            "news_find_stories",
-            "news_get_article",
-            "news_list_categories",
-            "news_list_sources",
-            "news_get_stats",
-            "news_get_trending_analytics",
-            "news_detect_surge",
-            "news_get_content_analytics",
-            "get_briefing",
-            "track_story",
-            "get_location_news",
-            "compare_locations",
-            "get_source_view",
-            "find_stories",
-            "get_article",
-            "list_categories",
-            "list_sources",
-            "get_stats",
-            "get_trending_analytics",
-            "detect_surge",
-            "get_content_analytics",
-        ],
-        signed_in_tools: &["news_get_my_feed", "get_my_feed"],
-    },
-    Server {
-        id: "weather",
-        name: "Mukoko Weather",
-        summary: "Weather intelligence for Zimbabwe: forecasts, frost and farming advice.",
-        url: "https://weather.mukoko.com/mcp",
-        sign_in_required: false,
-        public_tools: &[
-            "weather_get_current",
-            "weather_get_forecast",
-            "weather_get_hourly",
-            "weather_search_places",
-            "weather_get_alerts",
-            "get_current",
-            "get_forecast",
-            "search",
-        ],
-        signed_in_tools: &[],
-    },
-    Server {
-        id: "events",
-        name: "Mukoko Events",
-        summary: "Events discovery. Needs Mukoko sign-in.",
-        url: "https://events.mukoko.com/mcp",
-        sign_in_required: true,
-        public_tools: &[],
-        signed_in_tools: &[
-            "events_search",
-            "events_get",
-            "events_list",
-            "search_events",
-            "get_event",
-            "list_events",
-            "events_get_event",
-            "events_list_events",
-        ],
-    },
-    Server {
-        id: "mzizi",
-        name: "Mzizi",
-        summary: "Design-system search. Free lookups need no account; Fundi needs sign-in.",
-        url: "https://mcp.mzizi.dev/mcp",
-        sign_in_required: false,
-        public_tools: &["mzizi_search"],
-        signed_in_tools: &[],
-    },
-    Server {
-        id: "docs",
-        name: "Shamwari Docs",
-        summary: "Search the Shamwari documentation.",
-        url: "https://docs.shamwari.ai/mcp",
-        sign_in_required: false,
-        public_tools: &["search_shamwari", "query_docs_filesystem_shamwari"],
-        signed_in_tools: &[],
-    },
-    Server {
-        id: "github",
-        name: "Shamwari GitHub",
-        summary: "GitHub reviews and issues. Needs Mukoko sign-in.",
-        url: "https://github.shamwari.ai/mcp",
-        sign_in_required: true,
-        public_tools: &[],
-        signed_in_tools: &[
-            "shamwari_whoami",
-            "shamwari_list_pull_requests",
-            "shamwari_get_pull_request",
-            "shamwari_get_pull_request_diff",
-            "shamwari_list_issues",
-            "shamwari_get_issue",
-        ],
-    },
-];
-
-fn allowed_tools(server: &Server, signed_in: bool) -> Vec<&'static str> {
-    if server.sign_in_required && !signed_in {
-        return Vec::new();
+/// Who is calling, worked out here. The plugins Worker reads no header: it
+/// takes this as it is. `token` is the signed-in person's own Mukoko token,
+/// never an API key.
+fn plugin_caller(req: &Req, auth: &AuthContext) -> Value {
+    let person = auth.owner_person_id.as_deref().filter(|p| !p.is_empty());
+    let mut caller = json!({
+        "id": person.unwrap_or(&auth.api_key_id),
+        "signedIn": auth.key_type == WORKOS_KEY_TYPE,
+    });
+    if let Some(token) = person_session_token(req, auth) {
+        caller["token"] = json!(token);
     }
-    let mut tools = server.public_tools.to_vec();
-    if signed_in {
-        tools.extend_from_slice(server.signed_in_tools);
-    }
-    tools
+    caller
 }
 
-/// The same catalog shape as the TypeScript Worker. This reads no user data
-/// and does not initiate MCP connections. POST dispatch is a separate port.
-pub fn catalog(signed_in: bool) -> Value {
-    let servers: Vec<Value> = SERVERS
-        .iter()
-        .map(|server| {
-            json!({
-                "id": server.id,
-                "name": server.name,
-                "summary": server.summary,
-                "url": server.url,
-                "auth": if server.sign_in_required { "mukoko" } else { "public" },
-                "signed_in_required": server.sign_in_required,
-                "tools": allowed_tools(server, signed_in),
-            })
-        })
-        .collect();
-    json!({ "servers": servers })
+fn private(body: &Value, status: u16) -> Resp {
+    let mut res = Resp::json(body, status);
+    res.set_header("cache-control", "private, no-store");
+    res
 }
 
-async fn rate_limit<P: Platform>(p: &P, auth: &AuthContext) -> Result<Option<Resp>, String> {
-    // Same best-effort fixed-window budget as the TypeScript gateway.
-    // KV read/modify/write is not atomic; no claim of strict enforcement.
-    let seconds = p.now_ms() / 1000;
-    let caller = auth.owner_person_id.as_deref().unwrap_or(&auth.api_key_id);
-    let key = format!("mcp:{caller}:{}", seconds / 60);
-    let used = p
-        .kv_get(&key)
-        .await?
-        .and_then(|n| n.parse::<u32>().ok())
-        .unwrap_or(0);
-    if used >= 30 {
-        let mut res = Resp::json(&json!({ "error": "rate_limited" }), 429);
-        res.set_header("retry-after", &(60 - seconds % 60).to_string());
-        return Ok(Some(res));
-    }
-    p.kv_put(&key, &(used + 1).to_string(), Some(120)).await?;
-    Ok(None)
-}
-
-pub async fn handle_list<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled {
-    let auth = match authenticate(p, cfg, req).await {
-        AuthResult::Ok(auth) => auth,
-        other => return Ok(auth_failure(&other)),
+async fn ask<P: Platform>(p: &P, method: &str, args: &[Value]) -> Resp {
+    let got = from_module(
+        p,
+        "plugins",
+        PLUGINS_BINDING,
+        method,
+        args,
+        PLUGINS_TIMEOUT_MS,
+    )
+    .await;
+    let status = got
+        .as_ref()
+        .and_then(|g| g["status"].as_u64())
+        .filter(|s| (200..=599).contains(s));
+    let (Some(got), Some(status)) = (got, status) else {
+        let mut res = private(&unavailable("plugins"), 503);
+        res.set_header("retry-after", "5");
+        return res;
     };
-    if let Some(res) = rate_limit(p, &auth).await? {
-        return Ok(res);
+    let nothing = json!({});
+    let body = got.get("body").filter(|b| !b.is_null()).unwrap_or(&nothing);
+    let mut res = private(body, status as u16);
+    if let Some(wait) = got["retryAfter"].as_u64().filter(|w| *w > 0) {
+        res.set_header("retry-after", &wait.to_string());
     }
-    Ok(Resp::json(&catalog(auth.key_type == WORKOS_KEY_TYPE), 200))
+    res
+}
+
+pub async fn handle_list<P: Platform>(p: &P, req: &Req, auth: &AuthContext) -> Resp {
+    ask(p, "list", &[plugin_caller(req, auth)]).await
+}
+
+pub async fn handle_call<P: Platform>(p: &P, req: &Req, auth: &AuthContext) -> Resp {
+    // The size of what was sent, whatever Content-Length says.
+    let said = req
+        .header("content-length")
+        .and_then(|l| l.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if said > MCP_MAX_BODY as u64 || req.body.len() > MCP_MAX_BODY {
+        return private(&json!({ "error": "payload_too_large" }), 413);
+    }
+    let Ok(envelope) = serde_json::from_str::<Map<String, Value>>(&req.body) else {
+        return private(&json!({ "error": "invalid_json" }), 400);
+    };
+
+    // Rule 1, before anything leaves this Worker. It covers the whole of
+    // `params`, whatever the method, so a field the plugins Worker would drop
+    // is refused here too.
+    let params = envelope.get("params").filter(|v| !v.is_null());
+    if params.is_some_and(|v| needs_own_information(&v.to_string())) {
+        let id = envelope
+            .get("id")
+            .filter(|i| i.is_string() || i.is_number())
+            .cloned()
+            .unwrap_or(Value::Null);
+        return private(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": "own_information_not_sent" },
+            }),
+            409,
+        );
+    }
+
+    // Only the four fields of a call go on. Anything else a caller adds stays here.
+    let call: Map<String, Value> = ["server", "id", "method", "params"]
+        .into_iter()
+        .filter_map(|k| envelope.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect();
+    ask(p, "call", &[plugin_caller(req, auth), Value::Object(call)]).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::testing::{block_on, FakePlatform};
 
-    #[test]
-    fn signed_in_catalog_has_only_explicit_read_tools() {
-        let public = catalog(false);
-        let signed = catalog(true);
-        let public_servers = public["servers"].as_array().unwrap();
-        let signed_servers = signed["servers"].as_array().unwrap();
-        assert_eq!(public_servers.len(), 7);
-        for (a, b) in public_servers.iter().zip(signed_servers) {
-            assert_eq!(a["id"], b["id"]);
-            if a["signed_in_required"] == true {
-                assert_eq!(a["tools"], json!([]));
-            }
-            let server = SERVERS.iter().find(|s| a["id"] == s.id).unwrap();
-            assert_eq!(b["tools"], json!(allowed_tools(server, true)));
-        }
-        let github = signed_servers.iter().find(|s| s["id"] == "github").unwrap();
-        let tools = github["tools"].as_array().unwrap();
-        assert!(tools.contains(&json!("shamwari_get_pull_request")));
-        assert!(!tools.contains(&json!("shamwari_create_pull_request")));
-        assert!(!tools.contains(&json!("unlisted_tool")));
-    }
+    const JWT: &str = "header.payload.sig";
 
-    #[test]
-    fn route_requires_auth_without_contacting_any_plugin() {
-        let p = FakePlatform::new();
-        let req = Req {
-            method: "GET".into(),
-            url: "https://api.shamwari.ai/v1/mcp".into(),
-            ..Default::default()
-        };
-        let res = block_on(crate::router::handle(&p, &Config::default(), req));
-        assert_eq!(res.status, 401);
-        assert!(p.requests.borrow().is_empty());
-    }
-
-    #[test]
-    fn rate_budget_is_per_caller_and_resets_next_window() {
-        let p = FakePlatform::new();
-        let mut auth = AuthContext {
-            api_key_id: "first".into(),
-            owner_entity_id: "entity".into(),
+    fn key() -> AuthContext {
+        AuthContext {
+            api_key_id: "k1".into(),
+            owner_entity_id: "e1".into(),
             owner_person_id: None,
             key_type: "standard".into(),
             tier: "community".into(),
-            monthly_token_cap: 1,
+            monthly_token_cap: 100_000,
             scopes: None,
             training_consent: None,
-        };
-        for _ in 0..30 {
-            assert!(block_on(rate_limit(&p, &auth)).unwrap().is_none());
         }
-        let res = block_on(rate_limit(&p, &auth)).unwrap().unwrap();
-        assert_eq!(res.status, 429);
-        auth.api_key_id = "second".into();
-        assert!(block_on(rate_limit(&p, &auth)).unwrap().is_none());
-        auth.api_key_id = "first".into();
-        *p.now.borrow_mut() += 60_000;
-        assert!(block_on(rate_limit(&p, &auth)).unwrap().is_none());
+    }
+
+    fn person() -> AuthContext {
+        AuthContext {
+            api_key_id: "workos:p1".into(),
+            owner_person_id: Some("p1".into()),
+            key_type: WORKOS_KEY_TYPE.into(),
+            ..key()
+        }
+    }
+
+    fn post_raw(body: &str) -> Req {
+        Req {
+            method: "POST".into(),
+            url: "https://gw.example/v1/mcp".into(),
+            headers: vec![("authorization".into(), format!("Bearer {JWT}"))],
+            body: body.into(),
+        }
+    }
+
+    fn post(body: Value) -> Req {
+        post_raw(&body.to_string())
+    }
+
+    fn plugins(answer: Value) -> FakePlatform {
+        let p = FakePlatform::new();
+        p.on_call(move |_, _| Some(Ok(answer.clone())));
+        p
+    }
+
+    fn fine() -> FakePlatform {
+        plugins(json!({ "status": 200, "body": { "ok": true } }))
+    }
+
+    fn search(arguments: Value) -> Value {
+        json!({ "name": "kweli_search_places", "arguments": arguments })
+    }
+
+    #[test]
+    fn passes_a_signed_in_person_with_their_own_token_and_a_key_holder_with_none() {
+        let req = post(json!({}));
+        assert_eq!(
+            plugin_caller(&req, &person()),
+            json!({ "id": "p1", "signedIn": true, "token": JWT })
+        );
+        assert_eq!(
+            plugin_caller(&req, &key()),
+            json!({ "id": "k1", "signedIn": false })
+        );
+    }
+
+    #[test]
+    fn gives_the_plugins_worker_the_caller_and_only_the_four_fields_of_a_call() {
+        let p = fine();
+        let params = search(json!({ "query": "Harare" }));
+        let res = block_on(handle_call(
+            &p,
+            &post(json!({
+                "server": "kweli", "id": 7, "method": "tools/call", "params": params,
+                "extra": "x", "caller": { "id": "someone-else", "signedIn": true },
+            })),
+            &key(),
+        ));
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            *p.calls.borrow(),
+            [(
+                "PLUGINS.call".to_owned(),
+                vec![
+                    json!({ "id": "k1", "signedIn": false }),
+                    json!({ "server": "kweli", "id": 7, "method": "tools/call", "params": params }),
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn limits_the_actual_body_size_without_trusting_content_length() {
+        let p = fine();
+        // 20,000 characters, 40,000 bytes.
+        let big = post(json!({ "params": search(json!({ "query": "é".repeat(20_000) })) }));
+        assert_eq!(block_on(handle_call(&p, &big, &key())).status, 413);
+        let mut said = post(json!({}));
+        said.headers.push(("content-length".into(), "32769".into()));
+        assert_eq!(block_on(handle_call(&p, &said, &key())).status, 413);
+        assert!(p.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn refuses_a_body_that_is_not_one_json_object() {
+        let p = fine();
+        for bad in ["not json", "", "null", "7", r#"[{"server":"kweli"}]"#] {
+            let res = block_on(handle_call(&p, &post_raw(bad), &key()));
+            assert_eq!(res.status, 400, "{bad:?}");
+            assert_eq!(res.body_json(), json!({ "error": "invalid_json" }));
+        }
+        assert!(p.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn refuses_the_persons_own_information_anywhere_in_the_parameters() {
+        let p = fine();
+        for params in [
+            search(json!({ "query": "my payslip" })),
+            json!({ "name": "x", "arguments": {}, "_meta": { "note": "my payslip" } }),
+        ] {
+            let res = block_on(handle_call(
+                &p,
+                &post(
+                    json!({ "server": "kweli", "id": 3, "method": "tools/call", "params": params }),
+                ),
+                &key(),
+            ));
+            assert_eq!(res.status, 409);
+            assert_eq!(
+                res.body_json(),
+                json!({ "jsonrpc": "2.0", "id": 3, "error": { "code": -32000, "message": "own_information_not_sent" } })
+            );
+        }
+        assert!(p.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn passes_on_the_status_the_body_and_the_wait_and_marks_the_answer_private() {
+        let p = plugins(
+            json!({ "status": 429, "body": { "error": "rate_limited" }, "retryAfter": 17 }),
+        );
+        let limited = block_on(handle_list(&p, &post(json!({})), &key()));
+        assert_eq!(limited.status, 429);
+        assert_eq!(limited.header("retry-after"), Some("17"));
+        assert_eq!(limited.body_json(), json!({ "error": "rate_limited" }));
+        // One MCP server being down is that server's problem, said as such.
+        let body = json!({ "error": "mcp_unavailable", "server": "news" });
+        let p = plugins(json!({ "status": 502, "body": body }));
+        let down = block_on(handle_call(&p, &post(json!({ "server": "news" })), &key()));
+        assert_eq!((down.status, down.body_json()), (502, body));
+        assert_eq!(down.header("cache-control"), Some("private, no-store"));
+    }
+
+    #[test]
+    fn answers_503_for_plugins_alone_when_missing_throwing_or_answering_nonsense() {
+        let throws = FakePlatform::new();
+        throws.on_call(|_, _| Some(Err("boom".into())));
+        for p in [
+            FakePlatform::new(), // no such binding
+            throws,
+            plugins(json!({ "status": 0, "body": null })),
+            plugins(json!({ "status": "200" })),
+            plugins(Value::Null),
+        ] {
+            let res = block_on(handle_list(&p, &post(json!({})), &key()));
+            assert_eq!(res.status, 503);
+            assert_eq!(res.header("retry-after"), Some("5"));
+            assert_eq!(
+                res.body_json(),
+                json!({ "error": "module_unavailable", "module": "plugins", "retry": true })
+            );
+        }
+    }
+
+    #[test]
+    fn is_401_without_a_key_and_the_plugins_worker_is_not_asked() {
+        for method in ["GET", "POST"] {
+            let p = fine();
+            let req = Req {
+                method: method.into(),
+                url: "https://api.shamwari.ai/v1/mcp".into(),
+                ..Default::default()
+            };
+            let res = block_on(crate::router::handle(&p, &Config::default(), req));
+            assert_eq!(res.status, 401);
+            assert!(p.calls.borrow().is_empty());
+            assert!(p.requests.borrow().is_empty());
+        }
     }
 }

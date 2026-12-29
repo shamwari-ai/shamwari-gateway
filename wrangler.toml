@@ -56,6 +56,20 @@ secret_name = "NYUCHI_AI_GATEWAY_TOKEN"
 binding = "SERVERS_API"
 service = "nyuchi-servers-api-edge"
 
+# Plugins, the official MCP servers (src/mcp.rs): `shamwari-plugins` in
+# shamwari-ai/shamwari. `props` name this gateway, and the plugins Worker
+# answers nobody else. Without this entry `/v1/mcp` answers 503.
+[[services]]
+binding = "PLUGINS"
+service = "shamwari-plugins"
+props = { caller = "shamwari-gateway" }
+
+# Saved chats (src/saved_chats.rs): `shamwari-chats`. SAVED_CHATS below says who
+# they are on for.
+[[services]]
+binding = "CHATS"
+service = "shamwari-chats"
+
 [[queues.producers]]
 binding = "SINK"
 queue = "shamwari-sink"
@@ -73,6 +87,9 @@ OWN_SITES = "on"
 EMBEDDING_MODEL = "@cf/baai/bge-m3"
 GROUND_TOP_K = "6"
 AUTH_CACHE_TTL = "60"
+# Off here: nobody uses this Worker yet. The cutover copies the setting of the
+# day from shamwari/gateway/wrangler.jsonc, which is the owner's to widen.
+SAVED_CHATS = "off"
 CORS_ORIGINS = "https://shamwari.ai"
 ECONOMY_MODEL = "@cf/zai-org/glm-5.3"
 STANDARD_MODEL = "@cf/zai-org/glm-5.3"

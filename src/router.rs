@@ -3,7 +3,10 @@
 //! | Route                       | Handler                                  |
 //! | --------------------------- | ---------------------------------------- |
 //! | `GET /health` (any method)  | here                                     |
-//! | `GET /v1/mcp`               | [`crate::mcp::handle_list`]                |
+//! | `GET /ready`                | [`crate::ready::handle_ready`]           |
+//! | `GET /v1/mcp`               | [`crate::mcp::handle_list`]              |
+//! | `POST /v1/mcp`              | [`crate::mcp::handle_call`]              |
+//! | `/v1/conversations…` (any)  | [`crate::saved_chats::handle`]           |
 //! | `GET /v1/models`            | [`crate::gateway::handle_models`]        |
 //! | `POST /v1/ground/context`   | [`crate::gateway::handle_ground_context`] |
 //! | `POST /v1/channels/sms`     | [`crate::gateway::handle_sms`]           |
@@ -24,11 +27,13 @@
 //!   CORS wraps every other response from outside, so a browser sees it on
 //!   errors, the 500 included.
 
+use crate::auth::{auth_failure, authenticate, AuthResult};
 use crate::config::Config;
 use crate::failure::{console, from_error, public_reasons, FailureStep};
 use crate::gateway::Handled;
 use crate::http::{Req, Resp};
 use crate::platform::Platform;
+use crate::saved_chats::is_saved_chats_path;
 use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
@@ -60,7 +65,18 @@ pub fn dispatch<'a, P: Platform>(p: &'a P, cfg: &'a Config, req: Req) -> Dispatc
         let path = req.path();
         match (req.method.as_str(), path.as_str()) {
             (_, "/health") => Ok(health(cfg)),
-            ("GET", "/v1/mcp") => crate::mcp::handle_list(p, cfg, &req).await,
+            ("GET", "/ready") => Ok(crate::ready::handle_ready(p).await),
+            (_, path) if is_saved_chats_path(path) => Ok(match authenticate(p, cfg, &req).await {
+                AuthResult::Ok(auth) => crate::saved_chats::handle(p, cfg, &req, &auth).await,
+                failed => auth_failure(&failed),
+            }),
+            (method @ ("GET" | "POST"), "/v1/mcp") => Ok(match authenticate(p, cfg, &req).await {
+                AuthResult::Ok(auth) if method == "GET" => {
+                    crate::mcp::handle_list(p, &req, &auth).await
+                }
+                AuthResult::Ok(auth) => crate::mcp::handle_call(p, &req, &auth).await,
+                failed => auth_failure(&failed),
+            }),
             ("GET", "/v1/models") => g::handle_models(p, cfg, &req).await,
             ("POST", "/v1/ground/context") => g::handle_ground_context(p, cfg, &req).await,
             ("POST", "/v1/channels/sms") => g::handle_sms(p, cfg, &req).await,

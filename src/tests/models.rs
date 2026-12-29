@@ -83,9 +83,9 @@ fn only_answers_get() {
 }
 
 #[test]
-fn carries_no_cors_headers() {
+fn the_apps_model_picker_may_read_it() {
     let w = World::new();
     let r = get(&w, &[("authorization", &bearer()), ("origin", SITE)], "GET");
     assert_eq!(r.status, 200);
-    assert_eq!(r.header("access-control-allow-origin"), None);
+    assert_eq!(r.header("access-control-allow-origin"), Some(SITE));
 }

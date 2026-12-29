@@ -7,9 +7,11 @@
 //!   Never `*`, never `null`, and an origin is never reflected unless it is on
 //!   the list. Unset means the Shamwari sites; set but empty means NO origins,
 //!   so CORS can be switched off by configuration.
-//! - Only the chat endpoints (`/v1/chat/completions` and `/v1/responses`)
-//!   answer a preflight and carry CORS headers. The ground, SMS and USSD
-//!   endpoints and `/health` are untouched, so a page cannot read them.
+//! - Only what the web app calls answers a preflight and carries CORS headers:
+//!   the chat endpoints (`/v1/chat/completions` and `/v1/responses`), saved
+//!   chats, the project page's repository and GitHub calls, the usage page and
+//!   the model picker. The ground, SMS and USSD endpoints and `/health` are
+//!   untouched, so a page cannot read them.
 //! - No credentials: callers send a Bearer key in a header, not a cookie, so
 //!   `Access-Control-Allow-Credentials` is never set.
 //! - This widens who may READ a response in a browser. It does not
@@ -18,6 +20,7 @@
 use crate::auth::js_trim;
 use crate::config::Config;
 use crate::http::{Req, Resp};
+use crate::saved_chats::is_saved_chats_path;
 
 /// The app origin only. The marketing site (www) makes no API calls.
 pub const DEFAULT_CORS_ORIGINS: [&str; 1] = ["https://shamwari.ai"];
@@ -30,8 +33,33 @@ const ALLOW_HEADERS: &str = "authorization, content-type, idempotency-key, x-sha
 /// 409) and `Idempotent-Replayed`.
 const EXPOSE_HEADERS: &str = "Retry-After, Idempotent-Replayed";
 
-/// The chat endpoint, and Open Responses, which is the same chat path in another wire shape.
-pub const CORS_PATHS: [&str; 2] = ["/v1/chat/completions", "/v1/responses"];
+/// The chat endpoint, Open Responses (the same chat path in another wire
+/// shape), and what the project page asks about repositories.
+const POST_PATHS: [&str; 8] = [
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/projects/repositories",
+    "/v1/projects/github/status",
+    "/v1/projects/github/start",
+    "/v1/projects/github/finish",
+    "/v1/projects/github/repositories",
+    "/v1/projects/github/remove",
+];
+/// What the signed-in person has used, and the models they may choose.
+const GET_PATHS: [&str; 2] = ["/v1/usage", "/v1/models"];
+
+/// The methods a page may use on `path`, or `None` when CORS is not for it.
+fn methods_for(path: &str) -> Option<&'static str> {
+    if is_saved_chats_path(path) {
+        Some("GET, POST, PATCH, DELETE, OPTIONS")
+    } else if GET_PATHS.contains(&path) {
+        Some("GET, OPTIONS")
+    } else if POST_PATHS.contains(&path) {
+        Some("POST, OPTIONS")
+    } else {
+        None
+    }
+}
 
 /// Trimmed, with every trailing slash removed (a linear scan).
 fn normalise(o: &str) -> &str {
@@ -65,15 +93,12 @@ pub fn cors_origin(cfg: &Config, req: &Req) -> Option<String> {
         .then(|| origin.to_owned())
 }
 
-fn on_chat_path(req: &Req) -> bool {
-    CORS_PATHS.contains(&req.path().as_str())
-}
-
-/// A CORS preflight answer for the chat endpoint, or `None` to carry on to the routes.
+/// A CORS preflight answer for a path above, or `None` to carry on to the routes.
 pub fn preflight(cfg: &Config, req: &Req) -> Option<Resp> {
-    if req.method != "OPTIONS" || !on_chat_path(req) {
+    if req.method != "OPTIONS" {
         return None;
     }
+    let methods = methods_for(&req.path())?;
     // A real preflight names its origin and the method it wants. Anything else
     // is not CORS traffic and is left to the router, as before.
     if req.header("origin").is_none() || req.header("access-control-request-method").is_none() {
@@ -88,7 +113,7 @@ pub fn preflight(cfg: &Config, req: &Req) -> Option<Resp> {
     // then blocks the real request, which is the intended outcome.
     if let Some(origin) = cors_origin(cfg, req) {
         res.set_header("access-control-allow-origin", &origin);
-        res.set_header("access-control-allow-methods", "POST, OPTIONS");
+        res.set_header("access-control-allow-methods", methods);
         res.set_header("access-control-allow-headers", ALLOW_HEADERS);
         res.set_header("access-control-max-age", "600");
     }
@@ -100,7 +125,7 @@ pub fn preflight(cfg: &Config, req: &Req) -> Option<Resp> {
 /// allowed origin only. `Vary: Origin` goes on every chat response so a shared
 /// cache can never hand one origin's variant to another.
 pub fn with_cors(cfg: &Config, req: &Req, mut res: Resp) -> Resp {
-    if !on_chat_path(req) {
+    if methods_for(&req.path()).is_none() {
         return res;
     }
     // `headers.append('Vary', 'Origin')`: joined to any Vary already there.
@@ -166,8 +191,26 @@ mod tests {
     // ---- preflight
 
     #[test]
+    fn names_the_methods_each_path_takes() {
+        for (path, methods) in [
+            ("/v1/models", "GET, OPTIONS"),
+            ("/v1/usage", "GET, OPTIONS"),
+            ("/v1/conversations", "GET, POST, PATCH, DELETE, OPTIONS"),
+            (
+                "/v1/conversations/x/messages",
+                "GET, POST, PATCH, DELETE, OPTIONS",
+            ),
+            ("/v1/projects/repositories", "POST, OPTIONS"),
+        ] {
+            let res = preflight_via_router(Some(SITE), path, &env());
+            assert_eq!(res.status, 204, "{path}");
+            assert_eq!(res.header("Access-Control-Allow-Methods"), Some(methods));
+        }
+    }
+
+    #[test]
     fn lets_the_app_origin_send_the_headers_the_chat_app_sends() {
-        for path in CORS_PATHS {
+        for path in POST_PATHS {
             let res = preflight_via_router(Some(SITE), path, &env());
             assert_eq!(res.status, 204);
             assert_eq!(res.header("Access-Control-Allow-Origin"), Some(SITE));

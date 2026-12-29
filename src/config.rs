@@ -28,6 +28,8 @@ pub struct Config {
     pub workos_jwks_url: Option<String>,
     pub workos_monthly_token_cap: Option<String>,
     pub workos_max_token_age_seconds: Option<String>,
+    /// Who saved chats are on for: "on", a list of `sha256:<person id>`, or off.
+    pub saved_chats: Option<String>,
     pub cors_origins: Option<String>,
     pub embedding_model: Option<String>,
     pub ground_top_k: Option<String>,
