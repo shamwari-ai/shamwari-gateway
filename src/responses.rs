@@ -20,10 +20,13 @@
 //!   added or removed.
 //!
 //! WHAT IS REFUSED, AND WHY (never silently dropped). The chat path has no
-//! tools, no stored responses, no streaming, no structured output, no caller
-//! system prompt (Ground sets it) and no sampling controls. A field asking for
+//! tools, no stored responses, no structured output, no caller system prompt
+//! (Ground sets it) and no sampling controls. A field asking for
 //! one of those is a 400 `invalid_request` naming the `param`, as "Errors"
 //! requires, rather than an answer that quietly ignored it.
+//!
+//! `stream: true` is forwarded to the chat path, which writes chat chunks;
+//! [`ResponsesOut`] turns each into Open Responses events on the way out.
 //!
 //! The route is wired in [`crate::gateway::handle_open_responses`]:
 //! [`handle_responses`] takes the caller's authentication as [`AuthGate`] and
@@ -33,7 +36,9 @@ use crate::failure::{console, from_error, public_reasons, FailureStep};
 use crate::http::{Req, Resp};
 use crate::lang::js;
 use crate::platform::Platform;
+use crate::sse::{sse_data_lines, sse_event, take_sse_events, Out, SSE_DONE};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::future::Future;
 
 /// The spec's error types ("Errors" > "Error Types"), by HTTP status.
@@ -299,13 +304,8 @@ pub fn translate_request(body: &Value) -> Result<Translated, Resp> {
     let is_true = |k: &str| g(k) == Some(&Value::Bool(true));
 
     // --- Fields the chat path cannot honour: refused, never ignored. -------
-    // Streaming: the chat path does not stream, so there is no honest event
-    // sequence to send.
-    if is_true("stream") {
-        return Err(unsupported(
-            "stream",
-            "Streaming is not supported on this endpoint yet. Send \"stream\": false or omit it.",
-        ));
+    if g("stream").is_some_and(|v| !v.is_boolean()) {
+        return Err(invalid("stream", "stream must be true or false."));
     }
     if is_true("background") {
         return Err(unsupported(
@@ -475,6 +475,9 @@ pub fn translate_request(body: &Value) -> Result<Translated, Resp> {
     chat.insert("messages".into(), Value::Array(messages));
     if given(g("model")) {
         chat.insert("model".into(), g("model").cloned().unwrap_or_default());
+    }
+    if is_true("stream") {
+        chat.insert("stream".into(), Value::Bool(true));
     }
     for k in ["scope", "reach", "mode"] {
         if let Some(v) = g(k) {
@@ -750,9 +753,16 @@ pub fn chat_request(req: &Req, chat_body: &Value) -> Req {
 
 /// `POST /v1/responses`. `auth` is the caller's authentication; `chat` is the
 /// gateway's own chat handler, called in-process with an ordinary chat
-/// request carrying the caller's own credentials. `Err` from `chat` is an
-/// exception that escaped the chat path.
-pub async fn handle_responses<P, F, Fut>(p: &P, req: &Req, auth: AuthGate, chat: F) -> Resp
+/// request carrying the caller's own credentials, and with `events` as the
+/// place a streamed answer goes. `Err` from `chat` is an exception that escaped
+/// the chat path.
+pub async fn handle_responses<P, F, Fut>(
+    p: &P,
+    req: &Req,
+    auth: AuthGate,
+    events: &ResponsesOut<'_>,
+    chat: F,
+) -> Resp
 where
     P: Platform,
     F: FnOnce(Req) -> Fut,
@@ -804,6 +814,7 @@ where
         Ok(t) => t,
         Err(r) => return r,
     };
+    events.expect(&t.echo, created_at);
 
     let res = match chat(chat_request(req, &t.chat)).await {
         Ok(r) => r,
@@ -819,6 +830,10 @@ where
             );
         }
     };
+    if events.started() {
+        // The answer has gone out already, as events.
+        return res;
+    }
     if res.status != 200 {
         return translate_error(&res);
     }
@@ -844,9 +859,277 @@ where
     r
 }
 
+/// The response while it is still being written.
+fn in_progress(echo: &Echo, created_at: u64, id: &str, model: &str) -> Value {
+    json!({
+        "id": id,
+        "object": "response",
+        "created_at": created_at,
+        "completed_at": null,
+        "status": "in_progress",
+        "incomplete_details": null,
+        "model": model,
+        "previous_response_id": null,
+        "instructions": null,
+        "output": [],
+        "error": null,
+        "tools": [],
+        "tool_choice": echo.tool_choice,
+        "truncation": echo.truncation,
+        "parallel_tool_calls": echo.parallel_tool_calls,
+        "text": { "format": { "type": "text" } },
+        "metadata": echo.metadata,
+        "store": false,
+        "background": false,
+    })
+}
+
+/// What has come in from the chat path so far.
+#[derive(Default)]
+struct Written {
+    echo: Option<Echo>,
+    created_at: u64,
+    started: bool,
+    opened: bool,
+    finished: bool,
+    buf: Vec<u8>,
+    seq: u64,
+    /// 32 hex digits, from the chat id.
+    id: String,
+    chat_id: String,
+    model: String,
+    text: String,
+    finish: Value,
+    usage: Option<Value>,
+    shamwari: Option<Value>,
+}
+
+/// The [`Out`] the chat path writes to when `/v1/responses` was asked to
+/// stream: chat chunks come in, Open Responses events go out as they arrive.
+/// The terminal event carries the full ResponseResource, with Shamwari's
+/// `shamwari` object from the last chat chunk.
+pub struct ResponsesOut<'a> {
+    out: &'a dyn Out,
+    now: Box<dyn Fn() -> u64 + 'a>,
+    uuid: Box<dyn Fn() -> String + 'a>,
+    written: RefCell<Written>,
+}
+
+impl<'a> ResponsesOut<'a> {
+    /// `now` is in seconds.
+    pub fn new(
+        out: &'a dyn Out,
+        now: impl Fn() -> u64 + 'a,
+        uuid: impl Fn() -> String + 'a,
+    ) -> Self {
+        ResponsesOut {
+            out,
+            now: Box::new(now),
+            uuid: Box::new(uuid),
+            written: RefCell::default(),
+        }
+    }
+
+    /// The request whose answer is about to be written.
+    fn expect(&self, echo: &Echo, created_at: u64) {
+        let mut w = self.written.borrow_mut();
+        w.model = echo.model.clone().unwrap_or_else(|| "shamwari".into());
+        w.echo = Some(echo.clone());
+        w.created_at = created_at;
+    }
+
+    fn started(&self) -> bool {
+        self.written.borrow().started
+    }
+
+    fn event(&self, w: &mut Written, kind: &str, payload: Value) -> bool {
+        let mut body = json!({ "type": kind, "sequence_number": w.seq });
+        w.seq += 1;
+        if let (Some(b), Value::Object(p)) = (body.as_object_mut(), payload) {
+            b.extend(p);
+        }
+        self.out.send(&sse_event(kind, &body))
+    }
+
+    /// The events before the first piece of text.
+    fn open(&self, w: &mut Written) {
+        if w.opened {
+            return;
+        }
+        w.opened = true;
+        w.id = hex(&w.chat_id, || (self.uuid)().replace('-', ""));
+        let msg = format!("msg_{}", w.id);
+        let stub = self.stub(w);
+        self.event(w, "response.created", json!({ "response": stub }));
+        self.event(w, "response.in_progress", json!({ "response": stub }));
+        self.event(
+            w,
+            "response.output_item.added",
+            json!({
+                "output_index": 0,
+                "item": { "id": msg, "type": "message", "status": "in_progress", "role": "assistant", "content": [] },
+            }),
+        );
+        self.event(
+            w,
+            "response.content_part.added",
+            json!({
+                "item_id": msg,
+                "output_index": 0,
+                "content_index": 0,
+                "part": { "type": "output_text", "text": "", "annotations": [], "logprobs": [] },
+            }),
+        );
+    }
+
+    fn stub(&self, w: &Written) -> Value {
+        w.echo.as_ref().map_or(Value::Null, |echo| {
+            in_progress(echo, w.created_at, &format!("resp_{}", w.id), &w.model)
+        })
+    }
+
+    fn fail(&self, w: &mut Written, error: Value) {
+        self.open(w);
+        let mut response = self.stub(w);
+        response["status"] = json!("failed");
+        response["error"] = error;
+        self.event(w, "response.failed", json!({ "response": response }));
+        self.out.send(SSE_DONE);
+        w.finished = true;
+    }
+
+    /// One chat chunk. `false`: nobody is listening any more.
+    fn chunk(&self, w: &mut Written, chunk: &Value) -> bool {
+        if let Some(error) = chunk.get("error").filter(|e| given(Some(e))) {
+            self.fail(w, error.clone());
+            return true;
+        }
+        if let Some(id) = chunk.get("id").and_then(Value::as_str) {
+            w.chat_id = id.to_owned();
+        }
+        if let Some(m) = chunk.get("model").and_then(Value::as_str) {
+            w.model = m.to_owned();
+        }
+        self.open(w);
+        for (k, slot) in [("usage", &mut w.usage), ("shamwari", &mut w.shamwari)] {
+            if let Some(v) = chunk.get(k).filter(|v| given(Some(v))) {
+                *slot = Some(v.clone());
+            }
+        }
+        if let Some(f) = chunk
+            .pointer("/choices/0/finish_reason")
+            .filter(|f| f.as_str().is_some_and(|f| !f.is_empty()))
+        {
+            w.finish = f.clone();
+        }
+        match chunk
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+        {
+            Some(delta) if !delta.is_empty() => {
+                w.text.push_str(delta);
+                let msg = format!("msg_{}", w.id);
+                self.event(
+                    w,
+                    "response.output_text.delta",
+                    json!({
+                        "item_id": msg,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": delta,
+                        "logprobs": [],
+                    }),
+                )
+            }
+            _ => true,
+        }
+    }
+
+    /// The events after the last piece of text.
+    fn close(&self, w: &mut Written) {
+        self.open(w);
+        let Some(echo) = w.echo.clone() else { return };
+        let mut chat = json!({
+            "id": w.id,
+            "model": w.model,
+            "choices": [{ "message": { "content": w.text }, "finish_reason": w.finish }],
+        });
+        if let Some(u) = w.usage.take() {
+            chat["usage"] = u;
+        }
+        if let Some(s) = w.shamwari.take() {
+            chat["shamwari"] = s;
+        }
+        let out = to_response(&chat, &echo, w.created_at, (self.now)(), String::new);
+        let msg = format!("msg_{}", w.id);
+        let text = w.text.clone();
+        self.event(
+            w,
+            "response.output_text.done",
+            json!({ "item_id": msg, "output_index": 0, "content_index": 0, "text": text, "logprobs": [] }),
+        );
+        self.event(
+            w,
+            "response.content_part.done",
+            json!({
+                "item_id": msg,
+                "output_index": 0,
+                "content_index": 0,
+                "part": { "type": "output_text", "text": text, "annotations": [], "logprobs": [] },
+            }),
+        );
+        let item = out["output"][0].clone();
+        self.event(
+            w,
+            "response.output_item.done",
+            json!({ "output_index": 0, "item": item }),
+        );
+        let kind = if out["status"] == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        self.event(w, kind, json!({ "response": out }));
+        self.out.send(SSE_DONE);
+        w.finished = true;
+    }
+}
+
+impl Out for ResponsesOut<'_> {
+    fn start(&self, head: Resp) {
+        self.written.borrow_mut().started = true;
+        self.out.start(head);
+    }
+
+    fn send(&self, events: &str) -> bool {
+        let w = &mut *self.written.borrow_mut();
+        w.buf.extend_from_slice(events.as_bytes());
+        let mut listening = true;
+        for e in take_sse_events(&mut w.buf) {
+            if w.finished {
+                break;
+            }
+            // `[DONE]` is not JSON: the end is [`Out::end`].
+            if let Ok(chunk) = serde_json::from_str::<Value>(&sse_data_lines(&e)) {
+                listening &= self.chunk(w, &chunk);
+            }
+        }
+        listening
+    }
+
+    fn end(&self) {
+        let w = &mut *self.written.borrow_mut();
+        if !w.finished {
+            self.close(w);
+        }
+        self.out.end();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sse::Collect;
     use crate::testing::{block_on, FakePlatform};
     use std::cell::RefCell;
 
@@ -910,7 +1193,9 @@ mod tests {
     fn run(req: Req, auth: AuthGate, answer: Result<Resp, String>) -> (Resp, Option<Req>) {
         let p = FakePlatform::new();
         let seen = RefCell::new(None);
-        let r = block_on(handle_responses(&p, &req, auth, |chat| {
+        let out = Collect::default();
+        let events = ResponsesOut::new(&out, || 0, String::new);
+        let r = block_on(handle_responses(&p, &req, auth, &events, |chat| {
             *seen.borrow_mut() = Some(chat);
             async { answer }
         }));
@@ -1235,7 +1520,6 @@ mod tests {
     #[test]
     fn unsupported_features_are_a_400_naming_the_param() {
         let cases: Vec<(Value, &str)> = vec![
-            (json!({ "stream": true }), "stream"),
             (json!({ "background": true }), "background"),
             (
                 json!({ "previous_response_id": "resp_123" }),
@@ -1457,10 +1741,7 @@ mod tests {
     #[test]
     fn a_refused_body_never_reaches_the_chat_path() {
         let (res, sent) = run(
-            post(
-                &json!({ "input": PLAIN_Q, "stream": true }).to_string(),
-                &[],
-            ),
+            post(&json!({ "input": PLAIN_Q, "store": true }).to_string(), &[]),
             AuthGate::Ok,
             ok(json!({})),
         );

@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn escalates_on_hard_task_keywords_in_english_and_in_shona() {
+    fn escalates_on_hard_task_keywords_in_english_shona_and_ndebele() {
         assert_eq!(
             route(&[user("Please calculate my PAYE for August")], None, &cfg()).tier,
             Tier::Standard
@@ -583,6 +583,14 @@ mod tests {
             route(&[user("Tsanangura mutero wangu")], None, &cfg()).tier,
             Tier::Standard
         );
+        for q in [
+            "Chaza umthetho wePAYE",
+            "Bala i-PAYE yami kaNcwabakazi",
+            "Qhathanisa imithetho yemiholo",
+            "Bhala isivumelwano somsebenzi",
+        ] {
+            assert_eq!(route(&[user(q)], None, &cfg()).tier, Tier::Standard, "{q}");
+        }
     }
 
     #[test]
@@ -673,9 +681,7 @@ mod tests {
         let mut langs: Vec<&str> = kw.keys().copied().collect();
         langs.sort();
         assert_eq!(langs, ["en", "nd", "sn"]);
-        // Ndebele is empty today. A known gap, not an oversight: this fails
-        // loudly if someone fills it and forgets the escalation tests.
-        assert!(kw["nd"].is_empty());
+        assert!(kw["nd"].contains(&"chaza".to_owned()) && kw["nd"].contains(&"bala".to_owned()));
         assert!(kw["sn"].contains(&"tsanangura".to_owned()));
     }
 

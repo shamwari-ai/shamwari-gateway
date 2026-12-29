@@ -1,13 +1,15 @@
 //! A scripted [`Platform`] for tests: every port's tests use this one, so the
 //! runtime is faked the same way everywhere.
 
-use crate::platform::{HttpRequest, HttpResponse, Platform};
+use crate::platform::{AiOutput, HttpRequest, HttpResponse, Platform, StreamedResponse};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 type Responder = Box<dyn Fn(&HttpRequest) -> Option<Result<HttpResponse, String>>>;
 type CallResponder = Box<dyn Fn(&str, &[Value]) -> Option<Result<Value, String>>>;
+type StreamResponder = Box<dyn Fn(&HttpRequest) -> Option<Result<StreamedResponse, String>>>;
+type AiStreamResponder = Box<dyn Fn(&str, &Value) -> Option<Result<AiOutput, String>>>;
 type AiResponder = Box<dyn Fn(&str, &Value) -> Option<Result<Value, String>>>;
 
 #[derive(Default)]
@@ -15,6 +17,13 @@ pub struct FakePlatform {
     /// Tried in order; the first that answers wins. No answer is a network error.
     pub responders: RefCell<Vec<Responder>>,
     pub ai: RefCell<Vec<AiResponder>>,
+    /// Answers a request whose body is read as it arrives. No answer: one of
+    /// `responders` answers it whole.
+    pub streams: RefCell<Vec<StreamResponder>>,
+    /// The same, for a model asked to stream.
+    pub ai_streams: RefCell<Vec<AiStreamResponder>>,
+    /// Every timer goes off at once. Off: none ever does.
+    pub timers_fire: Cell<bool>,
     /// Every outbound request, in order (over a service binding or not).
     pub requests: RefCell<Vec<HttpRequest>>,
     /// The binding each `fetch_service` call went over, in order.
@@ -87,6 +96,39 @@ impl Platform for FakePlatform {
             }
         }
         Err(format!("no fake answer for {} {}", req.method, req.url))
+    }
+
+    async fn fetch_stream(&self, req: HttpRequest) -> Result<StreamedResponse, String> {
+        for r in self.streams.borrow().iter() {
+            if let Some(out) = r(&req) {
+                self.requests.borrow_mut().push(req.clone());
+                return out;
+            }
+        }
+        let res = self.fetch(req).await?;
+        Ok(StreamedResponse {
+            status: res.status,
+            headers: res.headers,
+            body: Box::pin(futures_util::stream::iter([Ok(res.body.into_bytes())])),
+        })
+    }
+
+    async fn sleep(&self, _ms: u32) {
+        if !self.timers_fire.get() {
+            std::future::pending().await
+        }
+    }
+
+    async fn ai_run_stream(&self, model: &str, input: &Value) -> Result<AiOutput, String> {
+        for r in self.ai_streams.borrow().iter() {
+            if let Some(out) = r(model, input) {
+                self.ai_calls
+                    .borrow_mut()
+                    .push((model.to_owned(), input.clone(), None));
+                return out;
+            }
+        }
+        self.ai_run(model, input, None).await.map(AiOutput::Json)
     }
 
     async fn fetch_service(&self, binding: &str, req: HttpRequest) -> Result<HttpResponse, String> {
@@ -167,4 +209,45 @@ impl Platform for FakePlatform {
 /// Run a future to completion on the test thread.
 pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     futures::executor::block_on(f)
+}
+
+/// The fields of a record that the live database would refuse it for: what its
+/// own validators ask, copied on 2026-12-29 (`store-rules.ts`). A refused
+/// record ends in the dead-letter queue.
+pub fn refused_fields<'a>(collection: &str, doc: &serde_json::Map<String, Value>) -> Vec<&'a str> {
+    let text = |k: &str| doc.get(k).is_some_and(Value::is_string);
+    let int = |k: &str| doc.get(k).is_some_and(Value::is_u64);
+    let of = |k: &str, allowed: &[&str]| {
+        doc.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|v| allowed.contains(&v))
+    };
+    let rules: Vec<(&str, bool)> = match collection {
+        "usageEvents" => vec![
+            ("_schemaVersion", of("_schemaVersion", &["v3.1"])),
+            ("apiKeyId", text("apiKeyId")),
+            ("ownerEntityId", text("ownerEntityId")),
+            ("endpoint", text("endpoint")),
+            ("billingPeriod", text("billingPeriod")),
+            ("requestCount", int("requestCount")),
+            ("responseStatus", int("responseStatus")),
+            ("createdAt", text("createdAt")),
+        ],
+        "serviceHealth" => vec![
+            ("_schemaVersion", of("_schemaVersion", &["v3.1"])),
+            ("serviceKey", text("serviceKey")),
+            (
+                "status",
+                of("status", &["healthy", "degraded", "outage", "unknown"]),
+            ),
+            ("lastCheckedAt", text("lastCheckedAt")),
+            ("updatedAt", text("updatedAt")),
+        ],
+        other => panic!("no recorded rule for {other}"),
+    };
+    rules
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(k, _)| k)
+        .collect()
 }

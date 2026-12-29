@@ -15,7 +15,9 @@ use crate::failure::console;
 use crate::model_router::{tier_name, Reach};
 use crate::platform::{HttpRequest, Platform};
 use crate::provenance::{conversation_trainable, license_class_name};
-use crate::types::{AuthContext, GroundChunk, Scope, SinkDatabase, SinkMessage, Tier};
+use crate::types::{
+    AuthContext, GroundChunk, Scope, SinkDatabase, SinkMessage, Tier, STORE_SCHEMA_VERSION,
+};
 use serde_json::{json, Map, Value};
 
 // ---------------------------------------------------------------------------
@@ -200,7 +202,7 @@ pub struct UsageInput<'a> {
 /// and time, and never any text.
 pub fn usage_event_doc(u: &UsageInput<'_>) -> SinkMessage {
     let r = u.result;
-    let mut doc = Map::new();
+    let mut doc = required_usage_fields(CHAT_ENDPOINT);
     let mut put = |k: &str, v: Value| {
         doc.insert(k.to_owned(), v);
     };
@@ -271,10 +273,7 @@ pub fn extractive_usage_doc(
         "latencyMs": latency_ms,
         "createdAt": iso_timestamp(now_ms),
     });
-    match v {
-        Value::Object(m) => m,
-        _ => unreachable!(),
-    }
+    with_required(CHAT_ENDPOINT, v)
 }
 
 /// The usage event of `/v1/ground/context` (`groundContext`): metered, and no
@@ -307,10 +306,30 @@ pub fn retrieval_usage_doc(
         "latencyMs": latency_ms,
         "createdAt": iso_timestamp(now_ms),
     });
-    match v {
-        Value::Object(m) => m,
-        _ => unreachable!(),
+    with_required("/v1/ground/context", v)
+}
+
+const CHAT_ENDPOINT: &str = "/v1/chat/completions";
+
+/// What the live `platform.usageEvents` rule asks of every record besides the
+/// owner, key, period and time: one without these is refused, and ends in the
+/// dead-letter queue. TypeScript sets them for an answer a model wrote; its
+/// extractive and retrieval events still lack them.
+fn required_usage_fields(endpoint: &str) -> Map<String, Value> {
+    let mut doc = Map::new();
+    doc.insert("_schemaVersion".into(), STORE_SCHEMA_VERSION.into());
+    doc.insert("endpoint".into(), endpoint.into());
+    doc.insert("requestCount".into(), 1.into());
+    doc.insert("responseStatus".into(), 200.into());
+    doc
+}
+
+fn with_required(endpoint: &str, event: Value) -> Map<String, Value> {
+    let mut doc = required_usage_fields(endpoint);
+    if let Value::Object(m) = event {
+        doc.extend(m);
     }
+    doc
 }
 
 /// Web chat traffic (`X-Shamwari-Channel: pwa`, any case). The marker is the
@@ -1030,6 +1049,8 @@ mod tests {
         assert_eq!(
             Value::Object(m.doc.clone()),
             json!({
+                "_schemaVersion": "v3.1", "endpoint": "/v1/chat/completions",
+                "requestCount": 1, "responseStatus": 200,
                 "ownerEntityId": "e1", "apiKeyId": "k1", "requestId": "req-1", "billingPeriod": "2026-01",
                 "scope": "platform", "tier": "economy", "reach": "r0", "reachClamped": true,
                 "routedTier": "standard", "provider": "workers-ai", "model": "@cf/zai-org/glm-5.3",

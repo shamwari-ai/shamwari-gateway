@@ -21,22 +21,10 @@ use std::sync::OnceLock;
 
 /// `shamwari/gateway/pricing.json`, verbatim. Keyed `provider/model`, the
 /// same key `provenance` uses, so what is priced is what actually served.
-pub const PRICING_JSON: &str = r#"{
-  "version": "2026-10-29",
-  "status": "estimate, not billing grade",
-  "currency": "USD",
-  "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
-  "retrieved": "2026-10-29",
-  "notes": "Keyed provider/model, the same key provenance.ts uses, so what is priced is what actually served. Input is priced uncached (the upper bound; cached-input token counts are not recorded). Excludes the edge embedding of the question and any Cloudflare plan or neuron allowances. A model not listed here is unpriced and its cost is null, never zero.",
-  "per_million_tokens": {
-    "workers-ai/@cf/zai-org/glm-5.3-flash": { "input": 0.15, "output": 0.5 },
-    "workers-ai/@cf/zai-org/glm-5.3": { "input": 1.4, "output": 4.4 }
-  }
-}
-"#;
+pub const PRICING_JSON: &str = include_str!("../data/pricing.json");
 
 /// The table's `version`, carried on every usage event beside the estimate.
-pub const PRICE_TABLE_VERSION: &str = "2026-10-29";
+pub const PRICE_TABLE_VERSION: &str = "2026-12-28";
 
 /// (input, output) USD per million tokens.
 fn prices() -> &'static HashMap<String, (f64, f64)> {
@@ -203,7 +191,11 @@ mod tests {
         let t: Value = serde_json::from_str(PRICING_JSON).unwrap();
         assert_eq!(validate_pricing(&t), Vec::<String>::new());
         assert_eq!(t["version"], PRICE_TABLE_VERSION);
-        assert_eq!(prices().len(), 2);
+        // Every row was read, none skipped.
+        assert_eq!(
+            prices().len(),
+            t["per_million_tokens"].as_object().unwrap().len()
+        );
     }
 
     #[test]

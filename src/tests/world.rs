@@ -13,7 +13,7 @@
 
 use crate::config::Config;
 use crate::http::{Req, Resp};
-use crate::platform::{HttpRequest, HttpResponse, Platform};
+use crate::platform::{AiOutput, HttpRequest, HttpResponse, Platform, StreamedResponse};
 use crate::testing::{block_on, FakePlatform};
 use crate::types::AuthContext;
 use serde_json::{json, Value};
@@ -139,6 +139,15 @@ pub struct TestPlatform {
 impl Platform for TestPlatform {
     async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, String> {
         self.fake.fetch(req).await
+    }
+    async fn fetch_stream(&self, req: HttpRequest) -> Result<StreamedResponse, String> {
+        self.fake.fetch_stream(req).await
+    }
+    async fn sleep(&self, ms: u32) {
+        self.fake.sleep(ms).await
+    }
+    async fn ai_run_stream(&self, m: &str, i: &Value) -> Result<AiOutput, String> {
+        self.fake.ai_run_stream(m, i).await
     }
     async fn ai_run(&self, m: &str, i: &Value, o: Option<&Value>) -> Result<Value, String> {
         self.fake.ai_run(m, i, o).await
@@ -281,13 +290,11 @@ impl World {
             if let Some(f) = &st.finish_reason {
                 choice["finish_reason"] = json!(f);
             }
-            let headers = match &st.served {
-                Some((provider, model)) => vec![
-                    ("cf-aig-provider".to_owned(), provider.clone()),
-                    ("cf-aig-model".to_owned(), model.clone()),
-                ],
-                None => vec![],
-            };
+            let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+            if let Some((provider, model)) = &st.served {
+                headers.push(("cf-aig-provider".to_owned(), provider.clone()));
+                headers.push(("cf-aig-model".to_owned(), model.clone()));
+            }
             Some(Ok(HttpResponse {
                 status: 200,
                 headers,

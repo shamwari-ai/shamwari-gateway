@@ -1276,3 +1276,27 @@ fn the_compact_envelope_has_only_what_a_narrow_channel_needs() {
     assert_eq!(r.status, 409);
     assert_eq!(r.body_json()["error"], "scope_requires_local_inference");
 }
+
+#[test]
+fn every_usage_event_is_one_the_live_database_accepts() {
+    use crate::testing::refused_fields;
+    let sent = |ask: &dyn Fn(&World) -> crate::http::Resp| {
+        let w = World::new();
+        assert_eq!(ask(&w).status, 200);
+        let doc = w.doc("usageEvents").expect("a usage event");
+        let doc = doc.as_object().unwrap().clone();
+        assert_eq!(refused_fields("usageEvents", &doc), [""; 0]);
+        doc["endpoint"].as_str().unwrap().to_owned()
+    };
+    let chat = "/v1/chat/completions";
+    assert_eq!(sent(&|w| w.chat(PLAIN_Q, json!({}))), chat);
+    assert_eq!(sent(&|w| w.chat(PLAIN_Q, json!({ "stream": true }))), chat);
+    assert_eq!(
+        sent(&|w| w.chat(PLAIN_Q, json!({ "mode": "extractive" }))),
+        chat
+    );
+    assert_eq!(
+        sent(&|w| w.context(PLAIN_Q, json!({}))),
+        "/v1/ground/context"
+    );
+}

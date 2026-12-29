@@ -25,8 +25,9 @@
 use crate::config::Config;
 use crate::failure::{console, from_body, from_error, FailureStep, InferenceFailed, StepFailure};
 use crate::model_router::{tier_name, Target, DEFAULT_MAX_OUTPUT_TOKENS};
-use crate::platform::{HttpRequest, Platform};
+use crate::platform::{within, AiOutput, HttpRequest, Platform};
 use crate::provenance::{resolve_license_class, WORKERS_AI_FALLBACK_MODEL};
+use crate::sse::Deltas;
 use crate::types::{LicenseClass, Message, Scope, Tier};
 use serde_json::{json, Map, Value};
 use std::fmt;
@@ -112,6 +113,22 @@ pub fn build_metadata(meta: &RequestMetadata) -> Map<String, Value> {
 /// the answer, not the reasoning.
 pub const REASONING_EFFORT: &str = "low";
 
+/// How long the Worker waits for AI Gateway. The chat client gives up at 45 s,
+/// and Ground may already have used 4 s, so this plus the Workers AI fallback
+/// has to finish inside what remains. The dynamic route's own node timeouts
+/// (10 s + 7 s + 5 s) sum to 22 s; this sits just above.
+///
+/// Streaming uses the same bound to *open* the stream (headers and the first
+/// piece of text). After that a long answer is not cut off.
+pub const GATEWAY_TIMEOUT_MS: u32 = 24_000;
+
+/// Workers AI binding, after AI Gateway has already failed or timed out.
+pub const WORKERS_AI_TIMEOUT_MS: u32 = 10_000;
+
+/// How long reading the AI Gateway token may take before the step is given up:
+/// the read has no abort signal, and one that hangs would hold the answer.
+const TOKEN_TIMEOUT_MS: u32 = 2_000;
+
 /// Rule 1 refused a provider call: `ScopeRefusal` in `scope.ts`. A refusal is
 /// a bug in a caller and surfaces as itself, never as "unavailable"; the
 /// chat handler answers it with the 409 `scope.rs` builds.
@@ -188,6 +205,7 @@ pub fn gateway_request(
     meta: &RequestMetadata,
     skip_cache: bool,
     max_tokens: u32,
+    stream: bool,
 ) -> HttpRequest {
     let mut headers = vec![
         ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -199,11 +217,16 @@ pub fn gateway_request(
             "cf-aig-metadata".to_owned(),
             Value::Object(build_metadata(meta)).to_string(),
         ),
+        // Logs stay on so a fallback or an upstream failure is visible, even
+        // while the gateway's own `collect_logs` is off; the payload stays out
+        // of them, so no question and no answer is retained (shamwari#427).
+        ("cf-aig-collect-log".to_owned(), "true".to_owned()),
+        ("cf-aig-collect-log-payload".to_owned(), "false".to_owned()),
     ];
     if skip_cache {
         headers.push(("cf-aig-skip-cache".to_owned(), "true".to_owned()));
     }
-    let body = json!({
+    let mut body = json!({
         "model": format!("dynamic/{}", cfg.cf_route_name.as_deref().unwrap_or_default()),
         "messages": messages,
         "temperature": 0.3,
@@ -214,12 +237,15 @@ pub fn gateway_request(
         // 2026-11-12); at "low" it answers in about 300 tokens.
         "reasoning_effort": REASONING_EFFORT,
     });
+    if stream {
+        body["stream"] = json!(true);
+    }
     HttpRequest {
         method: "POST".into(),
         url: gateway_url(cfg),
         headers,
         body: Some(body.to_string()),
-        timeout_ms: None,
+        timeout_ms: Some(GATEWAY_TIMEOUT_MS),
     }
 }
 
@@ -238,6 +264,34 @@ fn parse(
     cache_hit: bool,
 ) -> InferenceResult {
     let choice = j.get("choices").and_then(|c| c.get(0));
+    let usage = j.get("usage");
+    InferenceResult {
+        text: choice
+            .and_then(|c| c.pointer("/message/content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        finish_reason: finish_reason_of(j),
+        input_tokens: tokens(usage, "prompt_tokens"),
+        output_tokens: tokens(usage, "completion_tokens"),
+        ..gateway_served(provider_header, model_header, target, cache_hit)
+    }
+}
+
+fn finish_reason_of(j: &Value) -> String {
+    j.pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("stop")
+        .to_owned()
+}
+
+/// Who served, before there is a word of the answer.
+fn gateway_served(
+    provider_header: Option<&str>,
+    model_header: Option<&str>,
+    target: &Target,
+    cache_hit: bool,
+) -> InferenceResult {
     // A dynamic route reports what it chose in these headers. When they are
     // absent, what was asked for is taken to be what served.
     let pick = |h: Option<&str>, asked: &str| {
@@ -248,20 +302,11 @@ fn parse(
     };
     let provider = pick(provider_header, &target.provider);
     let model = pick(model_header, &target.model);
-    let usage = j.get("usage");
     InferenceResult {
-        text: choice
-            .and_then(|c| c.pointer("/message/content"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        finish_reason: choice
-            .and_then(|c| c.get("finish_reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("stop")
-            .to_owned(),
-        input_tokens: tokens(usage, "prompt_tokens"),
-        output_tokens: tokens(usage, "completion_tokens"),
+        text: String::new(),
+        finish_reason: "stop".into(),
+        input_tokens: 0,
+        output_tokens: 0,
         cache_hit,
         license_class: resolve_license_class(&provider, &model),
         substituted: provider != target.provider || model != target.model,
@@ -304,6 +349,49 @@ pub async fn via_gateway<P: Platform>(
     Ok(None)
 }
 
+/// The gateway call threw: a log line, and the reason for the caller.
+fn threw(e: String) -> StepFailure {
+    console::warn(&format!("gateway threw {e}"));
+    from_error(FailureStep::AiGateway, &e)
+}
+
+/// A 200 with no text is not an answer. Treated as a failure so the next rung
+/// engages, and so a blank is never stored as a teacher output.
+fn no_text(status: u16) -> StepFailure {
+    console::warn("gateway returned no text");
+    StepFailure {
+        step: FailureStep::AiGateway,
+        status: Some(status),
+        code: None,
+        message: "the model returned no text".into(),
+    }
+}
+
+/// Keep what AI Gateway said, not just its status: "424" alone hid a guardrail
+/// block for days.
+fn refused(status: u16, body: &str) -> StepFailure {
+    let why = from_body(FailureStep::AiGateway, status, body);
+    let code = match &why.code {
+        Some(Value::String(s)) => s.clone(),
+        Some(c) => c.to_string(),
+        None => String::new(),
+    };
+    console::warn(&format!("gateway {status} {code} {}", why.message));
+    why
+}
+
+/// A Secrets Store binding, so the token is read at request time and never
+/// sits in the Worker's own secrets. If the read fails the step is unavailable
+/// and the caller degrades, like any other gateway failure.
+async fn gateway_token<P: Platform>(p: &P) -> Result<String, StepFailure> {
+    let read = p.secret_store_get(CF_AIG_TOKEN);
+    match within(p, TOKEN_TIMEOUT_MS, "ai gateway token", read).await {
+        Ok(Some(t)) => Ok(t),
+        Ok(None) => Err(threw(format!("{CF_AIG_TOKEN} has no value"))),
+        Err(e) => Err(threw(e)),
+    }
+}
+
 async fn attempt<P: Platform>(
     p: &P,
     cfg: &Config,
@@ -313,19 +401,8 @@ async fn attempt<P: Platform>(
     skip_cache: bool,
     max_tokens: u32,
 ) -> Result<InferenceResult, StepFailure> {
-    let threw = |e: String| {
-        console::warn(&format!("gateway threw {e}"));
-        from_error(FailureStep::AiGateway, &e)
-    };
-    // A Secrets Store binding, so the token is read at request time and never
-    // sits in the Worker's own secrets. If the read fails the step is
-    // unavailable and the caller degrades, like any other gateway failure.
-    let token = match p.secret_store_get(CF_AIG_TOKEN).await {
-        Ok(Some(t)) => t,
-        Ok(None) => return Err(threw(format!("{CF_AIG_TOKEN} has no value"))),
-        Err(e) => return Err(threw(e)),
-    };
-    let req = gateway_request(cfg, &token, messages, meta, skip_cache, max_tokens);
+    let token = gateway_token(p).await?;
+    let req = gateway_request(cfg, &token, messages, meta, skip_cache, max_tokens, false);
     let res = p.fetch(req).await.map_err(threw)?;
     if res.ok() {
         let j: Value = serde_json::from_str(&res.body).map_err(|e| threw(e.to_string()))?;
@@ -336,29 +413,12 @@ async fn attempt<P: Platform>(
             target,
             res.header("cf-aig-cache-status") == Some("HIT"),
         );
-        // A 200 with no text is not an answer. Treated as a failure so the
-        // next rung engages, and so a blank is never stored as a teacher output.
         if !out.text.trim().is_empty() {
             return Ok(out);
         }
-        console::warn("gateway returned no text");
-        return Err(StepFailure {
-            step: FailureStep::AiGateway,
-            status: Some(res.status),
-            code: None,
-            message: "the model returned no text".into(),
-        });
+        return Err(no_text(res.status));
     }
-    // Keep what AI Gateway said, not just its status: "424" alone hid a
-    // guardrail block for days.
-    let why = from_body(FailureStep::AiGateway, res.status, &res.body);
-    let code = match &why.code {
-        Some(Value::String(s)) => s.clone(),
-        Some(c) => c.to_string(),
-        None => String::new(),
-    };
-    console::warn(&format!("gateway {} {code} {}", res.status, why.message));
-    Err(why)
+    Err(refused(res.status, &res.body))
 }
 
 /// The model's text from either shape Workers AI answers with: the older
@@ -376,8 +436,11 @@ pub fn workers_ai_text(out: &Value) -> String {
 
 /// The input [`via_workers_ai`] gives the binding. `max_tokens` only when a
 /// reach asks for less: a request with no reach is sent exactly as before.
-pub fn workers_ai_input(messages: &[Message], max_tokens: u32) -> Value {
+pub fn workers_ai_input(messages: &[Message], max_tokens: u32, stream: bool) -> Value {
     let mut input = json!({ "messages": messages, "reasoning_effort": REASONING_EFFORT });
+    if stream {
+        input["stream"] = json!(true);
+    }
     if max_tokens < DEFAULT_MAX_OUTPUT_TOKENS {
         input["max_tokens"] = json!(max_tokens);
     }
@@ -395,27 +458,39 @@ pub async fn via_workers_ai<P: Platform>(
     max_tokens: u32,
 ) -> Result<InferenceResult, StepError> {
     provider_scope(scope).map_err(StepError::ScopeRefusal)?;
-    let fb = p
-        .ai_run(
-            WORKERS_AI_FALLBACK_MODEL,
-            &workers_ai_input(messages, max_tokens),
-            None,
-        )
+    let input = workers_ai_input(messages, max_tokens, false);
+    let run = p.ai_run(WORKERS_AI_FALLBACK_MODEL, &input, None);
+    let fb = within(p, WORKERS_AI_TIMEOUT_MS, "workers ai", run)
         .await
         .map_err(StepError::Failed)?;
+    workers_ai_result(&fb, target).map_err(StepError::Failed)
+}
 
-    let text = workers_ai_text(&fb);
+fn workers_ai_result(fb: &Value, target: &Target) -> Result<InferenceResult, String> {
+    let text = workers_ai_text(fb);
     // No text is a failure, not an answer. This used to substitute a canned
     // apology, which then travelled as the model's output: stored as a
     // conversation under an open-weight teacher label and flagged trainable.
     if text.trim().is_empty() {
-        return Err(StepError::Failed("workers ai returned no text".into()));
+        return Err(NO_WORKERS_AI_TEXT.into());
     }
     let usage = fb.get("usage");
     Ok(InferenceResult {
         text,
         input_tokens: tokens(usage, "prompt_tokens"),
         output_tokens: tokens(usage, "completion_tokens"),
+        finish_reason: finish_reason_of(fb),
+        ..workers_ai_served(target)
+    })
+}
+
+const NO_WORKERS_AI_TEXT: &str = "workers ai returned no text";
+
+fn workers_ai_served(target: &Target) -> InferenceResult {
+    InferenceResult {
+        text: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
         cache_hit: false,
         provider: "workers-ai".into(),
         model: WORKERS_AI_FALLBACK_MODEL.into(),
@@ -425,7 +500,7 @@ pub async fn via_workers_ai<P: Platform>(
         substituted: true,
         path: InferencePath::WorkersAi,
         finish_reason: "stop".into(),
-    })
+    }
 }
 
 /// Both steps, in order: the gateway, then Workers AI.
@@ -462,6 +537,183 @@ pub async fn infer<P: Platform>(
             Err(InferError::Failed(InferenceFailed { failures }))
         }
     }
+}
+
+/// An answer that is still being written. The first piece of text is already
+/// here, so a blank stream has degraded before anything was promised to the
+/// caller.
+///
+/// [`InferenceStream::next`] gives the pieces; [`InferenceStream::result`] is
+/// what the path that does not stream would have returned for what has arrived,
+/// so the sink, provenance and metering stay one shape. Dropping it stops the
+/// model.
+pub struct InferenceStream {
+    first: Option<String>,
+    /// `None` when the upstream answered whole.
+    rest: Option<Deltas>,
+    result: InferenceResult,
+}
+
+impl InferenceStream {
+    /// An upstream that ignored `stream` and answered whole: one piece.
+    fn whole(result: InferenceResult) -> Self {
+        InferenceStream {
+            first: Some(result.text.clone()),
+            rest: None,
+            result: InferenceResult {
+                text: String::new(),
+                ..result
+            },
+        }
+    }
+
+    /// Reads up to the first text. `Ok(None)`: the stream ended with none.
+    async fn open(mut deltas: Deltas, served: InferenceResult) -> Result<Option<Self>, String> {
+        let mut result = served;
+        while let Some(d) = deltas.next().await? {
+            // Blank text is not a start: some models (Qwen) open with empty
+            // lines, which are left out.
+            let first = d.text.trim_start().to_owned();
+            note(&mut result, d);
+            if !first.is_empty() {
+                return Ok(Some(InferenceStream {
+                    first: Some(first),
+                    rest: Some(deltas),
+                    result,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The next piece of text, `None` when the answer is complete. `Err`: it
+    /// broke off part way.
+    pub async fn next(&mut self) -> Result<Option<String>, String> {
+        if let Some(first) = self.first.take() {
+            self.result.text.push_str(&first);
+            return Ok(Some(first));
+        }
+        let Some(rest) = self.rest.as_mut() else {
+            return Ok(None);
+        };
+        while let Some(d) = rest.next().await? {
+            let text = d.text.clone();
+            note(&mut self.result, d);
+            if !text.is_empty() {
+                self.result.text.push_str(&text);
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The answer as far as [`InferenceStream::next`] gave it.
+    pub fn result(self) -> InferenceResult {
+        self.result
+    }
+}
+
+/// What a delta says besides its text.
+fn note(result: &mut InferenceResult, d: crate::sse::UpstreamDelta) {
+    if let Some(f) = d.finish_reason.filter(|f| !f.is_empty()) {
+        result.finish_reason = f;
+    }
+    if let Some(n) = d.input_tokens {
+        result.input_tokens = n;
+    }
+    if let Some(n) = d.output_tokens {
+        result.output_tokens = n;
+    }
+}
+
+async fn attempt_stream<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    target: &Target,
+    messages: &[Message],
+    meta: &RequestMetadata,
+    max_tokens: u32,
+) -> Result<InferenceStream, StepFailure> {
+    let token = gateway_token(p).await?;
+    let req = gateway_request(cfg, &token, messages, meta, false, max_tokens, true);
+    let res = p.fetch_stream(req).await.map_err(threw)?;
+    let status = res.status;
+    if !(200..300).contains(&status) {
+        return Err(refused(status, &res.text().await.unwrap_or_default()));
+    }
+    let (provider, model) = (
+        res.header("cf-aig-provider").map(str::to_owned),
+        res.header("cf-aig-model").map(str::to_owned),
+    );
+    let cache_hit = res.header("cf-aig-cache-status") == Some("HIT");
+    // An upstream that ignored `stream` and answered JSON is still an answer.
+    if res
+        .header("content-type")
+        .is_some_and(|c| c.contains("application/json"))
+    {
+        let body = res.text().await.map_err(threw)?;
+        let j: Value = serde_json::from_str(&body).map_err(|e| threw(e.to_string()))?;
+        let out = parse(&j, provider.as_deref(), model.as_deref(), target, cache_hit);
+        return if out.text.trim().is_empty() {
+            Err(no_text(status))
+        } else {
+            Ok(InferenceStream::whole(out))
+        };
+    }
+    let served = gateway_served(provider.as_deref(), model.as_deref(), target, cache_hit);
+    InferenceStream::open(Deltas::new(res.body), served)
+        .await
+        .map_err(threw)?
+        .ok_or_else(|| no_text(status))
+}
+
+async fn workers_ai_stream<P: Platform>(
+    p: &P,
+    target: &Target,
+    messages: &[Message],
+    max_tokens: u32,
+) -> Result<InferenceStream, String> {
+    let input = workers_ai_input(messages, max_tokens, true);
+    let run = p.ai_run_stream(WORKERS_AI_FALLBACK_MODEL, &input);
+    match within(p, WORKERS_AI_TIMEOUT_MS, "workers ai", run).await? {
+        AiOutput::Json(fb) => workers_ai_result(&fb, target).map(InferenceStream::whole),
+        AiOutput::Stream(body) => {
+            let open = InferenceStream::open(Deltas::new(body), workers_ai_served(target));
+            within(p, WORKERS_AI_TIMEOUT_MS, "workers ai", open)
+                .await?
+                .ok_or_else(|| NO_WORKERS_AI_TEXT.to_owned())
+        }
+    }
+}
+
+/// Streaming counterpart of [`infer`]: the same two steps, the same Rule 1
+/// check before each, the same "no text is a failure".
+pub async fn infer_stream<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    target: &Target,
+    messages: &[Message],
+    meta: &RequestMetadata,
+    max_tokens: u32,
+) -> Result<InferenceStream, InferError> {
+    provider_scope(meta.scope).map_err(InferError::ScopeRefusal)?;
+    // The bound covers opening the stream, first text included; the answer
+    // itself then takes the time it takes. Dropping what did not open in time
+    // stops it, so no hung request runs on behind the next step.
+    let open = async { Ok(attempt_stream(p, cfg, target, messages, meta, max_tokens).await) };
+    let failure = match within(p, GATEWAY_TIMEOUT_MS, "ai gateway", open).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(f)) => f,
+        Err(e) => threw(e),
+    };
+    provider_scope(meta.scope).map_err(InferError::ScopeRefusal)?;
+    workers_ai_stream(p, target, messages, max_tokens)
+        .await
+        .map_err(|e| {
+            InferError::Failed(InferenceFailed {
+                failures: vec![failure, from_error(FailureStep::WorkersAi, &e)],
+            })
+        })
 }
 
 #[cfg(test)]

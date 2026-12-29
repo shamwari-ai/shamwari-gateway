@@ -17,7 +17,7 @@ use crate::lang::js;
 use crate::model_router::{targets, tier_name, DEFAULT_MAX_OUTPUT_TOKENS};
 use crate::platform::Platform;
 use crate::sink::{enqueue, iso_timestamp, random_uuid};
-use crate::types::{Message, Role, Scope, SinkDatabase, SinkMessage, Tier};
+use crate::types::{Message, Role, Scope, SinkDatabase, SinkMessage, Tier, STORE_SCHEMA_VERSION};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -147,7 +147,20 @@ pub async fn probe<P: Platform>(p: &P, cfg: &Config, tier: Tier) -> ProbeReport 
 /// that reads better off a flat set of per-path booleans.
 pub fn health_doc(report: &ProbeReport, now_ms: u64) -> SinkMessage {
     let ok = |path: &str| report.results.iter().any(|r| r.path == path && r.ok);
+    let status = if report.all_paths_healthy {
+        "healthy"
+    } else if report.serviceable {
+        "degraded"
+    } else {
+        "outage"
+    };
     let v = json!({
+        // Required by the database's own rule for this collection.
+        "_schemaVersion": STORE_SCHEMA_VERSION,
+        "serviceKey": "shamwari-gateway",
+        "status": status,
+        "lastCheckedAt": report.started_at,
+        "updatedAt": iso_timestamp(now_ms),
         "service": "shamwari-gateway",
         "check": "inference-degradation",
         "probeId": report.probe_id,
@@ -195,6 +208,7 @@ mod tests {
     use super::*;
     use crate::ai_gateway::CF_AIG_TOKEN;
     use crate::platform::HttpRequest;
+    use crate::testing::refused_fields;
     use crate::testing::{block_on, FakePlatform};
 
     const OK_BODY: &str = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}"#;
@@ -344,6 +358,8 @@ mod tests {
         assert_eq!(doc.database, SinkDatabase::Platform);
         assert_eq!(doc.collection, "serviceHealth");
         assert_eq!(doc.doc["gatewayOk"], true);
+        assert_eq!(doc.doc["status"], "degraded");
+        assert_eq!(refused_fields("serviceHealth", &doc.doc), [""; 0]);
         assert!(!doc.doc.contains_key("directOk"));
         assert_eq!(doc.doc["workersAiOk"], false);
         assert_eq!(doc.doc["allPathsHealthy"], false);

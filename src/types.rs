@@ -115,6 +115,10 @@ pub struct SinkMessage {
     pub doc: Map<String, Value>,
 }
 
+/// The version the shared database's own rules ask of a record in the
+/// collections that have one (`usageEvents`, `serviceHealth`).
+pub const STORE_SCHEMA_VERSION: &str = "v3.1";
+
 #[cfg(test)]
 mod tests {
     use super::*;
