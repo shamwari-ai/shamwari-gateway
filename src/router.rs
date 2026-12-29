@@ -18,12 +18,12 @@
 //!
 //! Three layers, as in TypeScript:
 //!
-//! - [`dispatch`] is the TypeScript `worker.fetch`: the routes, no CORS, and
+//! - [`dispatch_to`] is the TypeScript `worker.fetch`: the routes, no CORS, and
 //!   an `Err` for an exception that escaped a handler. The channels and
 //!   `/v1/responses` call it in-process for the chat path.
 //! - [`route`] answers such an `Err` `500 internal_error` with the cleaned
 //!   reason (the `try/catch` of the exported `fetch`).
-//! - [`handle`] is the exported `fetch`: a CORS preflight answers early, and
+//! - [`handle_to`] is the exported `fetch`: a CORS preflight answers early, and
 //!   CORS wraps every other response from outside, so a browser sees it on
 //!   errors, the 500 included.
 
@@ -34,6 +34,7 @@ use crate::gateway::Handled;
 use crate::http::{Req, Resp};
 use crate::platform::Platform;
 use crate::saved_chats::is_saved_chats_path;
+use crate::sse::{Collect, Out};
 use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
@@ -58,8 +59,24 @@ fn health(cfg: &Config) -> Resp {
     )
 }
 
-/// The routes without CORS (the TypeScript `worker.fetch`).
+/// [`dispatch_to`] for a caller that wants the whole answer at once: a
+/// streamed one comes back as one body.
 pub fn dispatch<'a, P: Platform>(p: &'a P, cfg: &'a Config, req: Req) -> Dispatched<'a> {
+    Box::pin(async move {
+        let out = Collect::default();
+        let res = dispatch_to(p, cfg, req, &out).await?;
+        Ok(out.take().unwrap_or(res))
+    })
+}
+
+/// The routes without CORS (the TypeScript `worker.fetch`). The two routes that
+/// can stream write to `out`; when they do, what they return is not the answer.
+pub fn dispatch_to<'a, P: Platform>(
+    p: &'a P,
+    cfg: &'a Config,
+    req: Req,
+    out: &'a dyn Out,
+) -> Dispatched<'a> {
     Box::pin(async move {
         use crate::gateway as g;
         let path = req.path();
@@ -81,8 +98,8 @@ pub fn dispatch<'a, P: Platform>(p: &'a P, cfg: &'a Config, req: Req) -> Dispatc
             ("POST", "/v1/ground/context") => g::handle_ground_context(p, cfg, &req).await,
             ("POST", "/v1/channels/sms") => g::handle_sms(p, cfg, &req).await,
             ("POST", "/v1/channels/ussd") => g::handle_ussd(p, cfg, &req).await,
-            ("POST", "/v1/responses") => g::handle_open_responses(p, cfg, &req).await,
-            ("POST", "/v1/chat/completions") => g::handle_chat(p, cfg, &req).await,
+            ("POST", "/v1/responses") => g::handle_open_responses(p, cfg, &req, out).await,
+            ("POST", "/v1/chat/completions") => g::handle_chat(p, cfg, &req, out).await,
             _ => Ok(Resp::json(&json!({ "error": "not_found" }), 404)),
         }
     })
@@ -102,19 +119,52 @@ pub fn internal_error(e: &str) -> Resp {
 }
 
 /// [`dispatch`], with an escaped exception answered `500 internal_error`.
-pub async fn route<P: Platform>(p: &P, cfg: &Config, req: Req) -> Resp {
-    match dispatch(p, cfg, req).await {
+pub async fn route<P: Platform>(p: &P, cfg: &Config, req: Req, out: &dyn Out) -> Resp {
+    match dispatch_to(p, cfg, req, out).await {
         Ok(r) => r,
         Err(e) => internal_error(&e),
     }
 }
 
+/// The CORS headers on the head of a streamed answer.
+struct CorsOut<'a> {
+    cfg: &'a Config,
+    req: &'a Req,
+    out: &'a dyn Out,
+}
+
+impl Out for CorsOut<'_> {
+    fn start(&self, head: Resp) {
+        self.out
+            .start(crate::cors::with_cors(self.cfg, self.req, head));
+    }
+    fn send(&self, events: &str) -> bool {
+        self.out.send(events)
+    }
+    fn end(&self) {
+        self.out.end();
+    }
+}
+
 /// The Worker's fetch handler: a CORS preflight answers early, and every other
-/// response carries the CORS headers (the TypeScript `export default`).
-pub async fn handle<P: Platform>(p: &P, cfg: &Config, req: Req) -> Resp {
+/// response carries the CORS headers (the TypeScript `export default`). When
+/// `out` was started, the answer went there and what this returns is unused.
+pub async fn handle_to<P: Platform>(p: &P, cfg: &Config, req: Req, out: &dyn Out) -> Resp {
     if let Some(early) = crate::cors::preflight(cfg, &req) {
         return early;
     }
-    let res = route(p, cfg, req.clone()).await;
+    let with_cors = CorsOut {
+        cfg,
+        req: &req,
+        out,
+    };
+    let res = route(p, cfg, req.clone(), &with_cors).await;
     crate::cors::with_cors(cfg, &req, res)
+}
+
+/// [`handle_to`], with a streamed answer as one body.
+pub async fn handle<P: Platform>(p: &P, cfg: &Config, req: Req) -> Resp {
+    let out = Collect::default();
+    let res = handle_to(p, cfg, req, &out).await;
+    out.take().unwrap_or(res)
 }

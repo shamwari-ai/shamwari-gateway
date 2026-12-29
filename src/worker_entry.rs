@@ -4,16 +4,20 @@
 use crate::config::Config;
 use crate::failure::console;
 use crate::http::{Req, Resp};
-use crate::platform::{HttpRequest, HttpResponse, Platform};
+use crate::platform::{AiOutput, HttpRequest, HttpResponse, Platform, StreamedResponse};
 use crate::router;
+use crate::sse::Out;
 use crate::types::SinkMessage;
+use futures_channel::{mpsc, oneshot};
+use futures_util::StreamExt;
 use js_sys::{Function, Reflect, JSON};
 use serde_json::Value;
+use std::cell::RefCell;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use worker::{
-    event, AbortController, Context, Env, Fetch, Headers, MessageBatch, MessageExt, Method,
-    RequestInit, Response, Result, ScheduleContext, ScheduledEvent,
+    event, AbortController, ByteStream, Context, Env, Fetch, Headers, MessageBatch, MessageExt,
+    Method, RequestInit, Response, Result, ScheduleContext, ScheduledEvent,
 };
 
 /// The Workers runtime behind [`Platform`].
@@ -95,6 +99,56 @@ impl Platform for WorkerPlatform {
                 .map_err(|e| e.to_string())?,
         };
         http_response(response).await
+    }
+
+    async fn fetch_stream(
+        &self,
+        req: HttpRequest,
+    ) -> std::result::Result<StreamedResponse, String> {
+        let request = worker_request(&req)?;
+        // Held for as long as the response is: dropping either stops the other end.
+        let abort = AbortOnDrop(AbortController::default());
+        let signal = abort.0.signal();
+        let fetcher = Fetch::Request(request);
+        let fetch = async {
+            fetcher
+                .send_with_signal(&signal)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        let mut response = match req.timeout_ms {
+            Some(ms) => crate::platform::within(self, ms, "request", fetch).await?,
+            None => fetch.await?,
+        };
+        let status = response.status_code();
+        let headers = response.headers().entries().collect();
+        let body = match response.stream() {
+            Ok(stream) => byte_stream(stream, Some(abort)),
+            // No body at all.
+            Err(_) => Box::pin(futures_util::stream::empty()),
+        };
+        Ok(StreamedResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    async fn sleep(&self, ms: u32) {
+        worker::Delay::from(std::time::Duration::from_millis(ms.into())).await
+    }
+
+    async fn ai_run_stream(
+        &self,
+        model: &str,
+        input: &Value,
+    ) -> std::result::Result<AiOutput, String> {
+        let args = [JsValue::from_str(model), to_js(input)?];
+        let out = self.call("AI", "run", &args).await?;
+        Ok(match out.dyn_into::<worker::web_sys::ReadableStream>() {
+            Ok(stream) => AiOutput::Stream(byte_stream(stream.into(), None)),
+            Err(whole) => AiOutput::Json(from_js(&whole)?),
+        })
     }
 
     async fn fetch_service(
@@ -200,7 +254,24 @@ impl Platform for WorkerPlatform {
     }
 }
 
-/// The fetch, or a timeout that aborts it, whichever finishes first.
+/// Stops a request nobody waits for any more. Aborting one that has finished
+/// does nothing.
+struct AbortOnDrop(AbortController);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.0).abort();
+    }
+}
+
+/// A body from the runtime. `abort` goes with it.
+fn byte_stream(stream: ByteStream, abort: Option<AbortOnDrop>) -> crate::platform::ByteStream {
+    Box::pin(stream.map(move |chunk| {
+        let _with_the_body = &abort;
+        chunk.map_err(|e| e.to_string())
+    }))
+}
+
 /// The runtime request for an [`HttpRequest`].
 fn worker_request(req: &HttpRequest) -> std::result::Result<worker::Request, String> {
     let headers = Headers::new();
@@ -230,6 +301,7 @@ async fn http_response(
     })
 }
 
+/// The fetch, or a timeout that aborts it, whichever finishes first.
 async fn futures_util_select(
     fetch: impl std::future::Future<Output = worker::Result<worker::Response>>,
     timer: worker::Delay,
@@ -291,7 +363,7 @@ fn config_from(env: &Env) -> Config {
 }
 
 #[event(fetch)]
-async fn fetch(mut request: worker::Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<Response> {
     let method = request.method().to_string();
     let url = request.url()?.to_string();
     let headers: Vec<(String, String)> = request
@@ -304,20 +376,77 @@ async fn fetch(mut request: worker::Request, env: Env, _ctx: Context) -> Result<
     } else {
         request.text().await.unwrap_or_default()
     };
-    let platform = WorkerPlatform { env: env.clone() };
-    let cfg = config_from(&env);
-    let res = router::handle(
-        &platform,
-        &cfg,
-        Req {
-            method,
-            url,
-            headers,
-            body,
-        },
-    )
-    .await;
-    to_response(res)
+    let req = Req {
+        method,
+        url,
+        headers,
+        body,
+    };
+
+    // The handler runs to its end whether or not the caller is still there: a
+    // streamed answer is metered and kept after its last piece has gone out.
+    // Until the first piece it can still answer with an ordinary response.
+    let (answer, answered) = oneshot::channel();
+    let (pieces, rest) = mpsc::unbounded();
+    let out = Pipe {
+        answer: RefCell::new(Some(answer)),
+        pieces,
+    };
+    ctx.wait_until(async move {
+        let platform = WorkerPlatform { env: env.clone() };
+        let cfg = config_from(&env);
+        let res = router::handle_to(&platform, &cfg, req, &out).await;
+        out.answer(res, false);
+    });
+    match answered.await {
+        Ok((res, false)) => to_response(res),
+        Ok((head, true)) => Response::builder()
+            .with_status(head.status)
+            .with_headers(worker_headers(&head)?)
+            .from_stream(rest.map(Ok::<Vec<u8>, worker::Error>)),
+        // Only when the handler itself was thrown away.
+        Err(_) => to_response(router::internal_error("the handler ended early")),
+    }
+}
+
+/// The caller's end of a streamed answer. The runtime drops the other side
+/// when the caller goes away, and [`Out::send`] then says so.
+struct Pipe {
+    /// The response, and whether its body follows in pieces. Gone once sent.
+    answer: RefCell<Option<oneshot::Sender<(Resp, bool)>>>,
+    pieces: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl Pipe {
+    /// The first response wins: after a stream started, what the handler
+    /// returns is not sent.
+    fn answer(&self, res: Resp, streams: bool) {
+        if let Some(answer) = self.answer.borrow_mut().take() {
+            let _ = answer.send((res, streams));
+        }
+    }
+}
+
+impl Out for Pipe {
+    fn start(&self, head: Resp) {
+        self.answer(head, true);
+    }
+    fn send(&self, events: &str) -> bool {
+        self.pieces
+            .unbounded_send(events.as_bytes().to_vec())
+            .is_ok()
+    }
+    fn end(&self) {
+        self.pieces.close_channel();
+    }
+}
+
+fn worker_headers(res: &Resp) -> Result<Headers> {
+    let headers = Headers::new();
+    for (k, v) in &res.headers {
+        headers.append(k, v)?;
+    }
+    Ok(headers)
 }
 
 /// The runtime's `Response` for one of ours. A null-body status (204, 304,
@@ -325,13 +454,9 @@ async fn fetch(mut request: worker::Request, env: Env, _ctx: Context) -> Result<
 /// runtime refuses one with a body, even an empty string. Headers are
 /// appended, never set, so a header a route repeats stays repeated.
 fn to_response(res: Resp) -> Result<Response> {
-    let headers = Headers::new();
-    for (k, v) in &res.headers {
-        headers.append(k, v)?;
-    }
     let builder = Response::builder()
         .with_status(res.status)
-        .with_headers(headers);
+        .with_headers(worker_headers(&res)?);
     Ok(if Resp::is_null_body_status(res.status) {
         builder.empty()
     } else {

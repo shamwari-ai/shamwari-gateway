@@ -6,7 +6,44 @@
 //! answers. Nothing outside `worker_entry` touches the runtime, so every rule
 //! the gateway enforces runs under `cargo test` on the host.
 
+use futures_util::stream::{self, Stream};
 use serde_json::Value;
+use std::pin::Pin;
+
+/// A body that is read as it arrives. Dropping it stops the sender.
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, String>>>>;
+
+/// A response whose body is still arriving.
+pub struct StreamedResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: ByteStream,
+}
+
+impl StreamedResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The rest of the body, as text.
+    pub async fn text(mut self) -> Result<String, String> {
+        use futures_util::StreamExt;
+        let mut out = Vec::new();
+        while let Some(chunk) = self.body.next().await {
+            out.extend(chunk?);
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+/// What a model asked to stream answers with: some ignore it and answer whole.
+pub enum AiOutput {
+    Json(Value),
+    Stream(ByteStream),
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HttpRequest {
@@ -44,6 +81,23 @@ pub trait Platform {
     /// An outbound HTTPS request. `Err` is a network-level failure or a timeout.
     async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, String>;
 
+    /// The same request, with the body read as it arrives. `timeout_ms` bounds
+    /// the wait for the headers, not the body.
+    async fn fetch_stream(&self, req: HttpRequest) -> Result<StreamedResponse, String> {
+        let res = self.fetch(req).await?;
+        Ok(StreamedResponse {
+            status: res.status,
+            headers: res.headers,
+            body: Box::pin(stream::iter([Ok(res.body.into_bytes())])),
+        })
+    }
+
+    /// Resolves after `ms` milliseconds. A runtime without a timer never does.
+    async fn sleep(&self, ms: u32) {
+        let _ = ms;
+        std::future::pending().await
+    }
+
     /// The same request over a service binding (`[[services]]` in
     /// `wrangler.toml`) to another Worker on the account: it never leaves
     /// Cloudflare and needs no public hostname. `binding` names the binding;
@@ -78,6 +132,11 @@ pub trait Platform {
         options: Option<&Value>,
     ) -> Result<Value, String>;
 
+    /// The same, asked to stream (`stream: true` is in `input`).
+    async fn ai_run_stream(&self, model: &str, input: &Value) -> Result<AiOutput, String> {
+        self.ai_run(model, input, None).await.map(AiOutput::Json)
+    }
+
     /// `AUTH_CACHE.get(key)`.
     async fn kv_get(&self, key: &str) -> Result<Option<String>, String>;
 
@@ -98,4 +157,22 @@ pub trait Platform {
 
     /// `n` cryptographically random bytes.
     fn random_bytes(&self, n: usize) -> Vec<u8>;
+}
+
+/// `withTimeout` in `timeout.ts`: bound work that has no abort signal of its
+/// own. The work itself is dropped; the caller stops waiting and degrades.
+pub async fn within<P: Platform, T>(
+    p: &P,
+    ms: u32,
+    label: &str,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    use futures_util::future::{select, Either};
+    let timer = p.sleep(ms);
+    futures_util::pin_mut!(work);
+    futures_util::pin_mut!(timer);
+    match select(work, timer).await {
+        Either::Left((out, _)) => out,
+        Either::Right(_) => Err(format!("{label} timed out")),
+    }
 }

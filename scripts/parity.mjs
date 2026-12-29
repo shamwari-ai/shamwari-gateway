@@ -86,7 +86,7 @@ const HEADERS = [
 ];
 
 /** Values that differ on every request, by key name, anywhere in a body. */
-const VOLATILE = new Set(["id", "request_id", "latency_ms", "created_at", "completed_at", "createdAt", "startedAt"]);
+const VOLATILE = new Set(["id", "request_id", "latency_ms", "created", "created_at", "completed_at", "createdAt", "startedAt"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function normalise(v) {
@@ -184,6 +184,20 @@ const KEYED = KEY
         body: JSON.stringify(chat({ mode: "extractive", reach: "r0" })),
       },
       {
+        name: "chat, extractive as a stream (no inference)",
+        method: "POST",
+        path: "/v1/chat/completions",
+        headers: { ...json, ...auth(KEY) },
+        body: JSON.stringify(chat({ mode: "extractive", stream: true })),
+      },
+      {
+        name: "chat, stream that is not a boolean",
+        method: "POST",
+        path: "/v1/chat/completions",
+        headers: { ...json, ...auth(KEY) },
+        body: JSON.stringify(chat({ stream: "yes" })),
+      },
+      {
         name: "chat, extractive compact (no inference)",
         method: "POST",
         path: "/v1/chat/completions",
@@ -216,6 +230,18 @@ const EXPECTED = {
   },
 };
 
+/** A streamed answer as a list: each event's name (when it has one) and its data. */
+function events(text) {
+  return text
+    .split("\n\n")
+    .filter(Boolean)
+    .map((e) => {
+      const line = (k) => e.split("\n").find((l) => l.startsWith(`${k}: `))?.slice(k.length + 2);
+      const data = line("data") ?? "";
+      return { event: line("event") ?? null, data: data === "[DONE]" ? data : JSON.parse(data) };
+    });
+}
+
 async function send(base, r) {
   const started = Date.now();
   try {
@@ -223,7 +249,8 @@ async function send(base, r) {
     const text = await res.text();
     let body;
     try {
-      body = { json: JSON.parse(text) };
+      const streamed = (res.headers.get("content-type") ?? "").includes("text/event-stream");
+      body = { json: streamed ? events(text) : JSON.parse(text) };
     } catch {
       body = { text };
     }

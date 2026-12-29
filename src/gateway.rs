@@ -30,7 +30,9 @@
 //! request, handed to [`ground`] for the Nyuchi API, and never logged, cached
 //! or stored.
 
-use crate::ai_gateway::{infer, InferError, RequestMetadata};
+use crate::ai_gateway::{
+    infer, infer_stream, InferError, InferenceResult, InferenceStream, RequestMetadata,
+};
 use crate::auth::{auth_failure, authenticate, js_truthy, person_session_token, AuthResult};
 use crate::channels::{handle_channel, sms::SMS, ussd::USSD, ChannelAdapter, ChannelText};
 use crate::config::Config;
@@ -45,7 +47,7 @@ use crate::idempotency::{self as idem, Begin, StoredResponse};
 use crate::keys::{permitted_scopes, usage_meter};
 use crate::lang::detect_language;
 use crate::model_router::{
-    apply_reach, is_reach, policy, route, Reach, DEFAULT_MAX_OUTPUT_TOKENS, REACHES,
+    apply_reach, is_reach, policy, route, Reach, Reached, DEFAULT_MAX_OUTPUT_TOKENS, REACHES,
 };
 use crate::personal::{
     needs_own_information, OWN_INFORMATION_CODE, OWN_INFORMATION_NOTICE,
@@ -53,7 +55,7 @@ use crate::personal::{
 };
 use crate::platform::Platform;
 use crate::pricing::{estimate_cost_usd, over_quota, PRICE_TABLE_VERSION};
-use crate::responses::{handle_responses, AuthGate};
+use crate::responses::{handle_responses, AuthGate, ResponsesOut};
 use crate::scope::{resolve_scope, Capability, Destination, ScopeInput, ScopeResolution};
 use crate::sink::{
     conversation_doc, enqueue, extractive_usage_doc, is_pwa, iso_timestamp, random_uuid,
@@ -62,7 +64,8 @@ use crate::sink::{
 use crate::skills::{
     parse_skills, skills_need_own_information, with_skills, AppliedSkill, SKILLS_MAX,
 };
-use crate::types::{AuthContext, GroundChunk, Message, Role};
+use crate::sse::{completion_json_to_sse, sse_data, sse_head, ChunkHead, Out, SSE_DONE};
+use crate::types::{AuthContext, GroundChunk, Message, Role, SinkMessage};
 use serde_json::{json, Map, Value};
 
 /// What a handler answers. `Err` is an exception that escaped the TypeScript
@@ -499,12 +502,15 @@ fn ground_unavailable(body: Value) -> Resp {
 /// The request fields that identify it for idempotency. A field the caller
 /// did not send is left out (the TypeScript `canonical` drops `undefined`);
 /// one sent as null is kept.
-fn fingerprint_of(body: &Map<String, Value>) -> String {
+fn fingerprint_of(body: &Map<String, Value>, stream: bool) -> String {
     let mut o = Map::new();
     for k in ["messages", "model", "scope", "mode", "reach", "format"] {
         if let Some(v) = body.get(k) {
             o.insert(k.to_owned(), v.clone());
         }
+    }
+    if stream {
+        o.insert("stream".to_owned(), Value::Bool(true));
     }
     idem::fingerprint(&Value::Object(o))
 }
@@ -522,8 +528,24 @@ fn worth_storing(text: &str) -> bool {
     !js_truthy(&degraded)
 }
 
-/// `POST /v1/chat/completions`.
-pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled {
+/// A finished answer, sent as the stream the caller asked for.
+fn send_whole<P: Platform>(p: &P, out: &dyn Out, answer: &Resp, replayed: bool) {
+    let mut head = sse_head();
+    if replayed {
+        head.set_header("idempotent-replayed", "true");
+    }
+    out.start(head);
+    out.send(&completion_json_to_sse(
+        &answer.body_json(),
+        p.now_ms() / 1000,
+    ));
+    out.end();
+}
+
+/// `POST /v1/chat/completions`. With `stream: true` a 200 is written to `out`,
+/// and what is returned is the same answer as JSON (empty when the stream
+/// broke off); everything else is JSON whatever was asked.
+pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn Out) -> Handled {
     let a = admitted!(admit(p, cfg, req, Capability::CloudInference, true).await);
 
     // Skills and the own-information flag are read only here:
@@ -586,6 +608,17 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled
         },
     };
 
+    let stream = match a.body.get("stream") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Ok(Resp::json(
+                &json!({ "error": "invalid_stream", "allowed": [true, false] }),
+                400,
+            ))
+        }
+    };
+
     let raw_key = req.header("idempotency-key").map(str::to_owned);
     if let Some(k) = &raw_key {
         if !idem::is_valid_key(k) {
@@ -605,6 +638,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled
         extractive_mode,
         reach,
         format,
+        out: stream.then_some(out),
     };
 
     let Some(raw_key) = raw_key else {
@@ -617,7 +651,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled
     // The key is scoped to the entity and to the whole request: the same key
     // with a different request is a mistake, not a retry.
     let k = idem::storage_key(&a.auth.owner_entity_id, &raw_key);
-    let fp = fingerprint_of(&a.body);
+    let fp = fingerprint_of(&a.body, stream);
     match idem::begin(p, &k, &fp).await {
         Begin::Conflict => {
             return Ok(Resp::json(
@@ -648,6 +682,9 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled
             };
             res.set_header("content-type", "application/json");
             res.set_header("idempotent-replayed", "true");
+            if stream && status == 200 {
+                send_whole(p, out, &res, true);
+            }
             return Ok(res);
         }
         Begin::New => {}
@@ -686,13 +723,16 @@ struct Chat<'a, P> {
     extractive_mode: bool,
     reach: Option<Reach>,
     format: Option<Format>,
+    /// Where the answer is written as it comes, when that was asked for.
+    out: Option<&'a dyn Out>,
 }
 
 impl<P: Platform> Chat<'_, P> {
     /// Compact is a shape, applied last, so both rungs and the replay agree.
     async fn shaped(&self) -> Handled {
         let res = self.produce().await?;
-        if self.format != Some(Format::Compact) || res.status != 200 {
+        // Compact is a JSON envelope for narrow channels. A stream stays SSE.
+        if self.format != Some(Format::Compact) || res.status != 200 || self.out.is_some() {
             return Ok(res);
         }
         let fold = |t: &str| plain(t);
@@ -702,6 +742,15 @@ impl<P: Platform> Chat<'_, P> {
             &to_compact(&res.body_json(), plain_labels),
             200,
         ))
+    }
+
+    /// An answer that was not written piece by piece, sent as a stream when
+    /// one was asked for.
+    fn whole(&self, answer: Resp) -> Resp {
+        if let Some(out) = self.out.filter(|_| answer.status == 200) {
+            send_whole(self.p, out, &answer, false);
+        }
+        answer
     }
 
     async fn produce(&self) -> Handled {
@@ -735,7 +784,7 @@ impl<P: Platform> Chat<'_, P> {
                     }],
                 })));
             }
-            return Ok(extractive_response(p, cfg, &rung, false).await);
+            return Ok(self.whole(extractive_response(p, cfg, &rung, false).await));
         }
 
         // PERSONAL SCOPE, BY THE GATEWAY'S OWN RULES (owner decision,
@@ -755,7 +804,7 @@ impl<P: Platform> Chat<'_, P> {
                     json!({ "error": "ground_unavailable", "retry": true }),
                 ));
             }
-            return Ok(extractive_response(p, cfg, &rung, false).await);
+            return Ok(self.whole(extractive_response(p, cfg, &rung, false).await));
         }
 
         let requested = a.body.get("model").and_then(Value::as_str);
@@ -785,8 +834,29 @@ impl<P: Platform> Chat<'_, P> {
             request_id: request_id.clone(),
         };
 
-        let result = match infer(p, cfg, target, &to_model, &meta, max_tokens).await {
-            Ok(r) => r,
+        let answered = match self.out {
+            None => infer(p, cfg, target, &to_model, &meta, max_tokens)
+                .await
+                .map(Answer::Whole),
+            Some(out) => infer_stream(p, cfg, target, &to_model, &meta, max_tokens)
+                .await
+                .map(|live| Answer::Live(Box::new(live), out)),
+        };
+        let generated = Generated {
+            chat: self,
+            g: &g,
+            routed: &routed,
+            language,
+            request_id: &request_id,
+            started,
+        };
+        match answered {
+            Ok(Answer::Whole(result)) => {
+                let (answer, records) = generated.finish(&result);
+                self.record(records).await;
+                Ok(Resp::json(&answer, 200))
+            }
+            Ok(Answer::Live(live, out)) => Ok(self.write(*live, out, &generated).await),
             Err(e) => {
                 // Every inference path failed. With a Ground hit there is
                 // still a cited answer to give; without one there is nothing
@@ -823,44 +893,147 @@ impl<P: Platform> Chat<'_, P> {
                     ));
                 }
                 console::error(&format!("inference unavailable, answering from Ground {e}"));
-                return Ok(extractive_response(p, cfg, &rung, true).await);
+                return Ok(self.whole(extractive_response(p, cfg, &rung, true).await));
             }
+        }
+    }
+
+    /// Write the answer as the model writes it, then what follows an answer.
+    async fn write(
+        &self,
+        mut live: InferenceStream,
+        out: &dyn Out,
+        generated: &Generated<'_, P>,
+    ) -> Resp {
+        let head = ChunkHead {
+            id: generated.request_id.into(),
+            model: format!(
+                "shamwari-{}",
+                crate::model_router::tier_name(generated.routed.target.tier)
+            )
+            .into(),
+            created: self.p.now_ms() / 1000,
         };
-        let latency_ms = p.now_ms().saturating_sub(started);
+        // Never kept for a retry: the caller did not get this answer whole.
+        let broken = Resp {
+            status: 200,
+            headers: vec![],
+            body: String::new(),
+        };
+        out.start(sse_head());
+        let mut listening = out.send(&head.open());
+        while listening {
+            match live.next().await {
+                Ok(Some(text)) => listening = out.send(&head.text(&text)),
+                Ok(None) => break,
+                Err(e) => {
+                    console::error(&format!("chat stream failed {} {e}", generated.request_id));
+                    out.send(&sse_data(&json!({ "error": {
+                        "message": "The answer stream ended before it finished.",
+                        "type": "server_error",
+                    } })));
+                    out.send(SSE_DONE);
+                    out.end();
+                    return broken;
+                }
+            }
+        }
+        // An answer the caller stopped is metered as far as it went.
+        let (answer, records) = generated.finish(&live.result());
+        if listening {
+            listening = out.send(&head.finish(&answer)) && out.send(SSE_DONE);
+        }
+        out.end();
+        self.record(records).await;
+        if listening {
+            Resp::json(&answer, 200)
+        } else {
+            broken
+        }
+    }
+
+    /// What follows an answer: the conversation row and the usage event.
+    ///
+    /// The web chat (X-Shamwari-Channel: pwa) keeps no content on the server
+    /// (owner decision, 2026-10-31): no conversation document. What remains is
+    /// the usage event, which never carries any text. Usage goes to the meter,
+    /// which may be the Servers API; everything else stays on the sink queue
+    /// (never an empty batch).
+    async fn record(&self, records: Vec<SinkMessage>) {
+        let (p, cfg) = (self.p, self.cfg);
+        let (queued, metered) =
+            split_for_delivery(records, is_pwa(self.req.header(CHANNEL_HEADER)));
+        enqueue(p, cfg, &queued, "sink").await;
+        let meter = usage_meter(cfg);
+        for m in &metered {
+            meter.record(p, cfg, &m.doc).await;
+        }
+    }
+}
+
+/// What the models gave: the whole answer, or one that is still being written.
+enum Answer<'a> {
+    Whole(InferenceResult),
+    Live(Box<InferenceStream>, &'a dyn Out),
+}
+
+/// Everything a generated answer is reported with.
+struct Generated<'a, P> {
+    chat: &'a Chat<'a, P>,
+    g: &'a GroundResult,
+    routed: &'a Reached,
+    language: Option<&'static str>,
+    request_id: &'a str,
+    started: u64,
+}
+
+impl<P: Platform> Generated<'_, P> {
+    /// The answer as the caller sees it, and what is recorded about it.
+    fn finish(&self, result: &InferenceResult) -> (Value, Vec<SinkMessage>) {
+        let Generated {
+            g,
+            routed,
+            language,
+            request_id,
+            ..
+        } = *self;
+        let (p, cfg, a) = (self.chat.p, self.chat.cfg, self.chat.a);
+        let target = &routed.target;
+        let latency_ms = p.now_ms().saturating_sub(self.started);
 
         let now_ms = p.now_ms();
         let now = iso_timestamp(now_ms);
-        let reach = self.reach;
+        let reach = self.chat.reach;
         let served = format!("{}/{}", result.provider, result.model);
-        let without = answered_without_own_information(&a.decision, &g);
+        let without = answered_without_own_information(&a.decision, g);
         let sink = vec![
             conversation_doc(&ConversationInput {
                 auth: &a.auth,
-                request_id: &request_id,
+                request_id,
                 surface: cfg.surface.as_deref(),
                 scope: a.decision.scope,
                 language,
                 messages: &a.raw_messages,
-                result: &result,
+                result,
                 chunks: &g.chunks,
                 tier: target.tier,
                 reach,
                 grounded: g.hit,
                 // Channel traffic (SMS, USSD) is never trainable: any value of
                 // the marker counts.
-                via_channel: self.req.header(CHANNEL_HEADER).is_some(),
+                via_channel: self.chat.req.header(CHANNEL_HEADER).is_some(),
                 answered_without_own_information: without,
                 now: &now,
             }),
             usage_event_doc(&UsageInput {
                 auth: &a.auth,
-                request_id: &request_id,
+                request_id,
                 scope: a.decision.scope,
                 tier: target.tier,
                 reach,
                 reach_clamped: routed.clamped,
                 routed_tier: routed.routed_tier,
-                result: &result,
+                result,
                 // An estimate from a versioned table, never billing-grade;
                 // null when the model that served is not priced.
                 cost_usd_estimate: estimate_cost_usd(
@@ -875,18 +1048,6 @@ impl<P: Platform> Chat<'_, P> {
             }),
         ];
 
-        // The web chat (X-Shamwari-Channel: pwa) keeps no content on the
-        // server (owner decision, 2026-10-31): no conversation document. What
-        // remains is the usage event, which never carries any text. Usage
-        // goes to the meter, which may be the Servers API; everything else
-        // stays on the sink queue (never an empty batch).
-        let (queued, metered) = split_for_delivery(sink, is_pwa(self.req.header(CHANNEL_HEADER)));
-        enqueue(p, cfg, &queued, "sink").await;
-        let meter = usage_meter(cfg);
-        for m in &metered {
-            meter.record(p, cfg, &m.doc).await;
-        }
-
         let tier = crate::model_router::tier_name(target.tier);
         let shamwari = shamwari_block(
             json!({
@@ -899,7 +1060,7 @@ impl<P: Platform> Chat<'_, P> {
                 "grounded": g.hit,
             }),
             &a.decision,
-            &g,
+            g,
             json!({
                 "cache_hit": result.cache_hit,
                 "inference_path": result.path.as_str(),
@@ -912,8 +1073,8 @@ impl<P: Platform> Chat<'_, P> {
                 "citations": citations_of(&g.chunks),
             }),
         );
-        Ok(Resp::json(
-            &json!({
+        (
+            json!({
                 "id": request_id,
                 "model": format!("shamwari-{tier}"),
                 "choices": [{
@@ -928,22 +1089,31 @@ impl<P: Platform> Chat<'_, P> {
                 },
                 "shamwari": shamwari,
             }),
-            200,
-        ))
+            sink,
+        )
     }
 }
 
 /// `POST /v1/responses` (Open Responses): a translator in front of the chat
 /// path, called in-process like the channels, so every rule of the chat path
 /// applies to it unchanged.
-pub async fn handle_open_responses<P: Platform>(p: &P, cfg: &Config, req: &Req) -> Handled {
+pub async fn handle_open_responses<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    req: &Req,
+    out: &dyn Out,
+) -> Handled {
     let gate = match authenticate(p, cfg, req).await {
         AuthResult::Ok(_) => AuthGate::Ok,
         AuthResult::Unavailable => AuthGate::Unavailable,
         AuthResult::Forbidden(d) => AuthGate::Forbidden(d),
         AuthResult::Invalid => AuthGate::Invalid,
     };
-    Ok(handle_responses(p, req, gate, |r| crate::router::dispatch(p, cfg, r)).await)
+    let events = ResponsesOut::new(out, || p.now_ms() / 1000, || random_uuid(p));
+    Ok(handle_responses(p, req, gate, &events, |r| {
+        crate::router::dispatch_to(p, cfg, r, &events)
+    })
+    .await)
 }
 
 /// `POST /v1/channels/sms` and `POST /v1/channels/ussd`: the operator's

@@ -8,7 +8,7 @@ cutover moves the route, the cron and the queue consumer to this Worker
 in one change.
 
 The original route set is ported, and so are plugin calls (`/v1/mcp`), saved
-chats and `/ready`. The TypeScript gateway has gained more since, and that has
+chats, `/ready` and answers sent as they are written (`stream: true`). The TypeScript gateway has gained more since, and that has
 to reach parity before the cutover too: see [what is left](#what-is-left).
 
 ## How it is built
@@ -53,10 +53,12 @@ This Worker deploys as `shamwari-gateway-rs` on workers.dev only:
 | queue `shamwari-sink`       | `worker_entry::queue` → `sink::drain`          | `worker.queue`, `sink.ts`        | done  |
 | cron (weekly probe)         | `worker_entry::scheduled` → `probe::scheduled` | `worker.scheduled`, `probe.ts`   | done  |
 
-`router::dispatch` is the TypeScript `worker.fetch` (no CORS); `/v1/responses`
+`router::dispatch_to` is the TypeScript `worker.fetch` (no CORS); `/v1/responses`
 and both channels call it again in-process for the chat path, as TypeScript
-does. `router::route` answers an error that escaped a handler with
-`500 internal_error` and the cleaned reason; `router::handle` answers a CORS
+does. The two routes that can stream write their events to an `Out`
+([`sse.rs`](../src/sse.rs)); `/v1/responses` gives the chat path one that turns
+chat chunks into Open Responses events. `router::route` answers an error that escaped a handler with
+`500 internal_error` and the cleaned reason; `router::handle_to` answers a CORS
 preflight and wraps every other response in CORS from outside, the 500
 included.
 
@@ -71,6 +73,7 @@ included.
 | `scope.rs`, `personal.rs`, `lang.rs`                            | `scope.ts`, `personal.ts`, `lang.ts`                                                | done |
 | `ground.rs`, `ground_store.rs`, `own_sites.rs`, `extractive.rs` | `ground.ts`, `ground-store.ts`, `own-sites.ts`, `extractive.ts`                     | done |
 | `models.rs`, `model_router.rs`, `ai_gateway.rs`                 | `models.ts`, `router.ts`, `gateway.ts`                                              | done |
+| `sse.rs`                                                        | `sse.ts`                                                                            | done |
 | `envelope.rs`, `failure.rs`, `provenance.rs`, `skills.rs`       | `envelope.ts`, `failure.ts`, `provenance.ts`, `skills.ts`                           | done |
 | `core.rs`, `sink.rs`, `probe.rs`                                | `core.ts`, `sink.ts`, `probe.ts`                                                    | done |
 | `responses.rs`, `channels/`                                     | `responses.ts`, `channels/`                                                         | done |
@@ -84,7 +87,6 @@ read it again before the cutover.
 
 | What                                                                 | TypeScript                                     | State here                                                                   |
 | -------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
-| Answers sent as they are written (`stream: true`)                    | `sse.ts`, `gateway.ts`, `responses.ts`         | not started; `Resp` holds a whole body today                                 |
 | Tools in a chat (`tools`, `tool_choice`)                             | `agentic.ts`                                   | not started                                                                  |
 | What a person has used, and their plan's limits (`GET /v1/usage`)    | `allowance.ts`, `plan.ts`, `usage-limits.json` | not started; it needs the `PersonUsage` Durable Object and its stored totals |
 | How much of a long chat is sent, and its summary (`summarise: true`) | `limits.ts`, `memory.ts`                       | not started                                                                  |
@@ -134,11 +136,11 @@ From the wiring (this change):
 
 - **`/health`** reports `runtime: "rust"` and the crate version (0.1.5);
   TypeScript reports `version: "1.0.0"` and no runtime.
-- **No `ctx.waitUntil`.** The usage meter, the sink enqueue and the
-  idempotency store are awaited before the response is returned, so their
+- **The whole handler runs in `ctx.waitUntil`.** An ordinary answer still waits
+  for the usage meter, the sink enqueue and the idempotency store, so their
   latency (a few ms to the queue; up to the 2 s Servers API timeout when that
-  meter is on) is added to the response. What is written, and what a failure
-  does, is unchanged.
+  meter is on) is added to it. A streamed one does not: they run after its last
+  event. What is written, and what a failure does, is unchanged.
 - **Malformed `messages`.** A `messages` value that is not a list of
   `{role: system|user|assistant, content: string}` is a
   `400 {"error":"invalid_messages"}`. TypeScript trusts the shape: it answers
@@ -152,6 +154,17 @@ error=unreadable_message` (no identifiers). TypeScript would send it to
 - **String handling.** The trim in `auth.rs` (the bearer token, the price
   keys) and in the channels' input now uses JavaScript's whitespace set, so
   U+0085 is no longer trimmed and U+FEFF is, as in TypeScript.
+
+From streaming:
+
+- **A caller who leaves part way.** The model is stopped, and what it wrote is
+  metered and kept like any other answer. TypeScript stops too, but in the local
+  runtime it wrote no usage event for such an answer.
+- **Usage events for the cited passage and for `/v1/ground/context`** carry
+  `_schemaVersion`, `endpoint`, `requestCount` and `responseStatus`. The live
+  collection refuses a record without them, and TypeScript sends them only for an
+  answer a model wrote.
+- **Tool calls in a stream are not passed on** until tools in a chat are here.
 
 From plugin calls and saved chats:
 
@@ -211,8 +224,8 @@ node scripts/parity.mjs --baseline ... --candidate ... --key PARITY_API_KEY
 ```
 
 With a key it also sends `GET /v1/models`, `POST /v1/ground/context`, and
-chat completions that cost no inference: `mode: "extractive"` at `reach: r0`
-and in the compact envelope, and the 400s and the personal-scope 409. The
+chat completions that cost no inference: `mode: "extractive"` at `reach: r0`,
+as a stream and in the compact envelope, and the 400s and the personal-scope 409. The
 TypeScript Worker meters the extractive ones (zero-token usage events) as it
 would any request with that key; the Rust Worker writes nothing while
 `SINK_ENABLED` is `"false"`.

@@ -9,4 +9,5 @@ mod idempotency;
 mod models;
 mod responses;
 mod router;
+mod stream;
 mod world;

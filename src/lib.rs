@@ -47,6 +47,7 @@ pub mod saved_chats;
 pub mod scope;
 pub mod sink;
 pub mod skills;
+pub mod sse;
 pub mod types;
 pub mod workos;
 
