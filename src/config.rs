@@ -22,6 +22,9 @@ pub struct Config {
     /// Servers API's edge Worker. Every Servers API call then goes over it,
     /// and `SERVERS_API_URL` is not needed.
     pub servers_api_binding: bool,
+    /// True when the Worker has the `LIVE` service binding (`live.rs`).
+    /// Optional: chat works without it.
+    pub live_binding: bool,
     /// True when the Worker has the `PERSON_USAGE` Durable Object binding.
     /// Without it a signed-in person keeps the monthly cap.
     pub person_usage_binding: bool,

@@ -64,6 +64,12 @@ binding = "PLUGINS"
 service = "shamwari-plugins"
 props = { caller = "shamwari-gateway" }
 
+# Weather, events and places for a general question (src/live.rs):
+# `shamwari-live`. Take this entry out to switch it off.
+[[services]]
+binding = "LIVE"
+service = "shamwari-live"
+
 # Saved chats (src/saved_chats.rs): `shamwari-chats`. SAVED_CHATS below says who
 # they are on for.
 [[services]]

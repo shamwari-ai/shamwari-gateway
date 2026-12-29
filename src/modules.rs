@@ -21,7 +21,7 @@ fn down(module: &str, why: &str) {
 
 /// The platform's own words for a deadline that passed (`worker_entry`).
 fn why(error: &str) -> &'static str {
-    if error == "timeout" {
+    if error == "timeout" || error.ends_with(" timed out") {
         "timeout"
     } else {
         "error"
@@ -65,7 +65,12 @@ pub fn module_response(module: &str, got: Result<HttpResponse, String>) -> Resp 
     res
 }
 
-/// A typed call of a module (`fromModule`): what it gave, or `None` to carry on.
+/// What a module gave, or `None` to carry on without it (`fromModule`).
+pub(crate) fn settled<T>(module: &str, got: Result<T, String>) -> Option<T> {
+    got.inspect_err(|e| down(module, why(e))).ok()
+}
+
+/// A typed call of a module: what it gave, or `None` to carry on.
 pub async fn from_module<P: Platform>(
     p: &P,
     module: &str,
@@ -74,11 +79,8 @@ pub async fn from_module<P: Platform>(
     args: &[Value],
     timeout_ms: u32,
 ) -> Option<Value> {
-    match p.call_service(binding, method, args, timeout_ms).await {
-        Ok(v) => Some(v),
-        Err(e) => {
-            down(module, why(&e));
-            None
-        }
-    }
+    settled(
+        module,
+        p.call_service(binding, method, args, timeout_ms).await,
+    )
 }
