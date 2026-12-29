@@ -510,10 +510,7 @@ mod tests {
     }
 
     fn user(content: &str) -> Message {
-        Message {
-            role: Role::User,
-            content: content.into(),
-        }
+        Message::new(Role::User, content)
     }
 
     fn shipped() -> Value {

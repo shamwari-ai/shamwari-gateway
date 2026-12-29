@@ -418,6 +418,7 @@ mod tests {
             tier: "community".into(),
             monthly_token_cap: 100_000,
             scopes: None,
+            capabilities: None,
             training_consent: None,
         }
     }

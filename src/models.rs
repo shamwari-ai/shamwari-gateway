@@ -106,10 +106,7 @@ mod tests {
     #[test]
     fn lists_only_ids_the_router_pins_to_their_own_tier() {
         let c = cfg();
-        let hello = [Message {
-            role: Role::User,
-            content: "hello".into(),
-        }];
+        let hello = [Message::new(Role::User, "hello")];
         for id in public_model_ids(&c) {
             let target = route(&hello, Some(&id), &c);
             assert_eq!(Some(target.tier), policy().alias(&id), "{id}");

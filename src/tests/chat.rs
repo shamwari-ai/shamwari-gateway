@@ -1042,6 +1042,7 @@ fn a_body_that_is_not_json_or_has_no_messages_is_a_400() {
         r#"{"messages":null}"#,
         r#"[]"#,
         r#""x""#,
+        r#"{"messages":"hello"}"#,
     ] {
         let r = send(b);
         assert_eq!(r.status, 400, "{b}");
@@ -1052,9 +1053,9 @@ fn a_body_that_is_not_json_or_has_no_messages_is_a_400() {
         );
     }
     for b in [
-        r#"{"messages":"hello"}"#,
-        r#"{"messages":[{"role":"tool","content":"x"}]}"#,
-        r#"{"messages":[{"role":"user"}]}"#,
+        r#"{"messages":[{"role":"developer","content":"x"}]}"#,
+        r#"{"messages":["x"]}"#,
+        r#"{"messages":[{"content":"x"}]}"#,
     ] {
         let r = send(b);
         assert_eq!(r.status, 400, "{b}");

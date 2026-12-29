@@ -79,6 +79,7 @@ pub fn auth() -> AuthContext {
         tier: "community".into(),
         monthly_token_cap: 100_000,
         scopes: None,
+        capabilities: None,
         training_consent: Some(true),
     }
 }
@@ -107,6 +108,8 @@ pub struct Settings {
     /// `cf-aig-provider` / `cf-aig-model` on the gateway's answer.
     pub served: Option<(String, String)>,
     pub finish_reason: Option<String>,
+    /// Tools the model asks to call, on either rung.
+    pub tool_calls: Vec<Value>,
     pub usage: Value,
 }
 
@@ -123,6 +126,7 @@ impl Default for Settings {
             answer: "generated".into(),
             served: None,
             finish_reason: None,
+            tool_calls: vec![],
             usage: json!({}),
         }
     }
@@ -287,6 +291,9 @@ impl World {
                 }));
             }
             let mut choice = json!({ "message": { "content": st.answer } });
+            if !st.tool_calls.is_empty() {
+                choice["message"]["tool_calls"] = json!(st.tool_calls);
+            }
             if let Some(f) = &st.finish_reason {
                 choice["finish_reason"] = json!(f);
             }
@@ -313,6 +320,8 @@ impl World {
             }
             Some(if st.fallback_fails {
                 Err("workers ai down".into())
+            } else if !st.tool_calls.is_empty() {
+                Ok(json!({ "choices": [{ "message": { "content": st.answer, "tool_calls": st.tool_calls } }] }))
             } else {
                 Ok(json!({ "response": st.answer }))
             })

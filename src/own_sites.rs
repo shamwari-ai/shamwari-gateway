@@ -775,10 +775,7 @@ pub(crate) mod tests {
     }
 
     fn ask(q: &str) -> Vec<Message> {
-        vec![Message {
-            role: Role::User,
-            content: q.into(),
-        }]
+        vec![Message::new(Role::User, q)]
     }
 
     fn host(url: &str) -> String {

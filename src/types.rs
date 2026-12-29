@@ -52,12 +52,35 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// What a tool answered, on the agentic path only (`agentic.rs`).
+    Tool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One turn. The last three fields belong to a conversation with tools
+/// (`agentic.rs`), and are on the wire only when they are there.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Message {
     pub role: Role,
+    /// Empty when an assistant turn is only tool calls.
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+}
+
+impl Message {
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Message {
+            role,
+            content: content.into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +110,11 @@ pub struct AuthContext {
     /// scope gate allows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<Scope>>,
+    /// What this key may do beyond a grounded chat (`factory:run`,
+    /// `agents:build`; see `agentic.rs`). Absent means nothing: tools and a
+    /// caller's system prompt stay off. Not the same thing as `scopes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
     /// The caller agreed that their conversations may become Shamwari Mind
     /// training material. Only an explicit `true` counts: absent means nobody
     /// asked, and storing a conversation is not consent to train on it.
