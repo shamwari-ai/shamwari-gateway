@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::failure::console;
 use crate::keys::{SERVERS_API_BINDING, SERVERS_API_BINDING_ORIGIN};
 use crate::model_router::{tier_name, Reach};
-use crate::platform::{HttpRequest, HttpResponse, Platform};
+use crate::platform::{within, HttpRequest, HttpResponse, Platform, KEEP_TIMEOUT_MS};
 use crate::provenance::{conversation_trainable, license_class_name};
 use crate::types::{
     AuthContext, GroundChunk, Message, Scope, SinkDatabase, SinkMessage, Tier, STORE_SCHEMA_VERSION,
@@ -384,7 +384,8 @@ pub async fn enqueue<P: Platform>(
                 return sent;
             }
         };
-        if let Err(e) = p.queue_send(&v).await {
+        let send = p.queue_send(&v);
+        if let Err(e) = within(p, KEEP_TIMEOUT_MS, "queue", send).await {
             console::error(&format!("{context} enqueue failed {e}"));
             return sent;
         }

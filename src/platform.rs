@@ -183,6 +183,10 @@ pub trait Platform {
     fn random_bytes(&self, n: usize) -> Vec<u8>;
 }
 
+/// How long keeping a record may take. A whole answer goes out once its record
+/// is kept, so a queue or a store that hangs must not hold it.
+pub const KEEP_TIMEOUT_MS: u32 = 2_000;
+
 /// `withTimeout` in `timeout.ts`: bound work that has no abort signal of its
 /// own. The work itself is dropped; the caller stops waiting and degrades.
 pub async fn within<P: Platform, T>(

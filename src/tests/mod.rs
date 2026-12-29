@@ -2,6 +2,7 @@
 //! run against the real router over the shared fake world ([`world`]).
 mod channels;
 mod chat;
+mod containment;
 mod cors;
 mod ground_context;
 mod handlers;

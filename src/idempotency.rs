@@ -14,7 +14,7 @@
 //! [`complete`] refuses it itself too.
 
 use crate::auth::{console, Level};
-use crate::platform::Platform;
+use crate::platform::{within, Platform, KEEP_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -33,6 +33,9 @@ pub fn is_valid_key(key: &str) -> bool {
 pub const DONE_TTL_SECONDS: u64 = 600;
 /// A started request that never finished expires. 60 s is KV's minimum.
 pub const PENDING_TTL_SECONDS: u64 = 60;
+/// How long the store may hold up a request. The web chat sends a key with
+/// every question.
+const BEGIN_TIMEOUT_MS: u32 = 2000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredResponse {
@@ -202,7 +205,7 @@ pub async fn begin<P: Platform>(p: &P, k: &str, fp: &str) -> Begin {
             .await?;
         Ok::<Begin, String>(Begin::New)
     };
-    match attempt.await {
+    match within(p, BEGIN_TIMEOUT_MS, "idempotency store", attempt).await {
         Ok(b) => b,
         Err(e) => {
             console(
@@ -232,7 +235,11 @@ pub async fn complete<P: Platform>(
         response: response.clone(),
     };
     let stored = match serde_json::to_string(&done) {
-        Ok(s) => p.kv_put(&done_key(k), &s, Some(DONE_TTL_SECONDS)).await,
+        Ok(s) => {
+            let key = done_key(k);
+            let put = p.kv_put(&key, &s, Some(DONE_TTL_SECONDS));
+            within(p, KEEP_TIMEOUT_MS, "idempotency store", put).await
+        }
         Err(e) => Err(e.to_string()),
     };
     if let Err(e) = stored {
@@ -242,7 +249,9 @@ pub async fn complete<P: Platform>(
 
 /// A failed attempt is not an answer: let the retry run.
 pub async fn release<P: Platform>(p: &P, k: &str) {
-    if let Err(e) = p.kv_delete(&pending_key(k)).await {
+    let key = pending_key(k);
+    let delete = p.kv_delete(&key);
+    if let Err(e) = within(p, KEEP_TIMEOUT_MS, "idempotency store", delete).await {
         console(
             Level::Warn,
             &format!("idempotency marker not released; it expires on its own {e}"),

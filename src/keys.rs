@@ -19,7 +19,7 @@
 use crate::agentic::AGENTIC_CAPABILITIES;
 use crate::auth::{console, Level};
 use crate::config::Config;
-use crate::platform::{HttpRequest, HttpResponse, Platform};
+use crate::platform::{within, HttpRequest, HttpResponse, Platform, KEEP_TIMEOUT_MS};
 use crate::types::{AuthContext, Scope};
 use serde_json::{json, Map, Value};
 
@@ -507,7 +507,8 @@ async fn queue_record<P: Platform>(p: &P, cfg: &Config, doc: &Map<String, Value>
         doc.insert("spilled".into(), Value::Bool(true));
     }
     let msg = json!({ "database": "platform", "collection": "usageEvents", "doc": doc });
-    if let Err(e) = p.queue_send(&msg).await {
+    let send = p.queue_send(&msg);
+    if let Err(e) = within(p, KEEP_TIMEOUT_MS, "queue", send).await {
         console(Level::Error, &format!("sink enqueue failed {e}"));
     }
 }

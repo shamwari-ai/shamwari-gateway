@@ -10,7 +10,7 @@
 use crate::config::Config;
 use crate::http::{Req, Resp};
 use crate::keys::{key_service, VerifyOutcome};
-use crate::platform::Platform;
+use crate::platform::{within, Platform};
 use crate::types::AuthContext;
 use crate::workos::{looks_like_jwt, verify_workos_token, WorkosOutcome, WORKOS_KEY_TYPE};
 use serde_json::{json, Value};
@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 
 /// Every Shamwari API key starts with this. Anything else is never sent to the key service.
 pub const KEY_PREFIX: &str = "sk_shamwari_";
+/// How long the saved-key cache may take before a request goes on without it.
+const CACHE_TIMEOUT_MS: u32 = 1000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthResult {
@@ -89,17 +91,20 @@ pub async fn authenticate<P: Platform>(p: &P, cfg: &Config, req: &Req) -> AuthRe
         ttl.max(60.0)
     };
 
-    // A KV read that fails, or a cached value that cannot be read, is not a
-    // verdict on the key. TypeScript lets the throw reach the Worker's 500;
-    // this signature has no error arm, so it denies as unavailable instead.
-    let cached = match p.kv_get(&cache_key).await {
-        Ok(v) => v,
-        Err(_) => return AuthResult::Unavailable,
+    // A cache that fails or hangs is a miss: the key service still decides,
+    // and still fails closed.
+    let read = async {
+        let text = p.kv_get(&cache_key).await?;
+        let v = text.map(|t| serde_json::from_str::<Value>(&t)).transpose();
+        v.map_err(|e| e.to_string())
     };
-    if let Some(text) = cached {
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            return AuthResult::Unavailable;
-        };
+    let cached = within(p, CACHE_TIMEOUT_MS, "key cache read", read)
+        .await
+        .unwrap_or_else(|e| {
+            console(Level::Warn, &format!("key cache not read {e}"));
+            None
+        });
+    if let Some(v) = cached {
         if v == json!("invalid") {
             return AuthResult::Invalid;
         }
@@ -136,7 +141,8 @@ async fn remember<P: Platform>(p: &P, key: &str, value: &str, ttl: f64) {
     if !ttl.is_finite() {
         return; // KV refuses a non-finite expirationTtl; TypeScript swallows that refusal
     }
-    let _ = p.kv_put(key, value, Some(ttl as u64)).await;
+    let write = p.kv_put(key, value, Some(ttl as u64));
+    let _ = within(p, CACHE_TIMEOUT_MS, "key cache write", write).await;
 }
 
 /// The signed-in person's own WorkOS access token, already verified by
@@ -517,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_kv_read_denies_as_unavailable_and_calls_nothing() {
+    fn a_failing_kv_read_is_a_miss_and_the_key_service_decides() {
         let p = fakes::Rec::new();
         p.faults.kv_get.set(true);
         let r = block_on(authenticate(
@@ -525,8 +531,10 @@ mod tests {
             &core_cfg("60"),
             &req_with(Some(&format!("Bearer {RAW}"))),
         ));
+        // Nothing answers here, so it still fails closed.
         assert_eq!(r, AuthResult::Unavailable);
-        assert!(p.requests.borrow().is_empty());
+        assert_eq!(p.requests.borrow().len(), 1);
+        assert!(take_logs().iter().any(|l| l.contains("key cache not read")));
     }
 
     #[test]
