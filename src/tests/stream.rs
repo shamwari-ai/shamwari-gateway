@@ -292,7 +292,7 @@ fn an_answer_the_caller_stops_is_read_no_further_and_is_metered_but_not_replayed
         ],
         body: ask(PLAIN_Q, json!({ "stream": true })).to_string(),
     };
-    block_on(crate::router::handle_to(&w.p, &w.cfg, req, &out));
+    block_on(crate::router::serve(&w.p, &w.cfg, req, &out, |_| ()));
     assert_eq!(read.get(), 3, "the model is stopped");
     assert_eq!(out.got.borrow().matches("word ").count(), 2);
     assert!(w.doc("usageEvents").is_some());

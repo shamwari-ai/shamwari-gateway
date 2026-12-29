@@ -44,6 +44,7 @@ This Worker deploys as `shamwari-gateway-rs` on workers.dev only:
 | `GET /ready`                | `ready::handle_ready`                          | `ready.ts`                       | done  |
 | `GET`, `POST /v1/mcp`       | `mcp::handle_list`, `mcp::handle_call`         | `mcp.ts`                         | done  |
 | `/v1/conversations…` (any)  | `saved_chats::handle`                          | `saved-chats.ts`                 | done  |
+| `GET /v1/profile/missing`   | `profile.rs`                                   | `profile.ts`                     | done  |
 | `GET /v1/usage`             | `allowance::handle_usage`                      | `allowance.ts`, `plan.ts`        | done  |
 | `GET /v1/models`            | `gateway::handle_models`                       | `index.ts`, `models.ts`          | done  |
 | `POST /v1/ground/context`   | `gateway::handle_ground_context`               | `groundContext` in `index.ts`    | done  |
@@ -59,7 +60,7 @@ and both channels call it again in-process for the chat path, as TypeScript
 does. The two routes that can stream write their events to an `Out`
 ([`sse.rs`](../src/sse.rs)); `/v1/responses` gives the chat path one that turns
 chat chunks into Open Responses events. `router::route` answers an error that escaped a handler with
-`500 internal_error` and the cleaned reason; `router::handle_to` answers a CORS
+`500 internal_error` and the cleaned reason; `router::serve` answers a CORS
 preflight and wraps every other response in CORS from outside, the 500
 included.
 
@@ -79,6 +80,7 @@ included.
 | `core.rs`, `sink.rs`, `probe.rs`                                | `core.ts`, `sink.ts`, `probe.ts`                                                    | done |
 | `responses.rs`, `channels/`                                     | `responses.ts`, `channels/`                                                         | done |
 | `allowance.rs`, `plan.rs`, `limits.rs`, `memory.rs`             | `allowance.ts`, `plan.ts`, `limits.ts`, `memory.ts`                                 | done |
+| `metrics.rs`, `profile.rs`                                      | `metrics.ts`, `profile.ts`                                                          | done |
 | `live.rs`, `repositories.rs`                                    | `live.ts`, `repositories.ts`                                                        | done |
 | `mcp.rs`, `modules.rs`, `ready.rs`, `saved_chats.rs`            | `mcp.ts`, `modules.ts`, `ready.ts`, `saved-chats.ts`                                | done |
 | `worker_entry.rs`                                               | `export default` (`fetch`, `queue`, `scheduled`)                                    | done |
@@ -88,14 +90,11 @@ included.
 Read from the TypeScript gateway at `d94c6b1` (2026-12-29). It keeps growing, so
 read it again before the cutover.
 
-| What                                                                                 | TypeScript     | State here                |
-| ------------------------------------------------------------------------------------ | -------------- | ------------------------- |
-| Which details a person has still to give (`GET /v1/profile/missing`, new 2026-12-29) | `profile.ts`   | not started               |
-| Request metrics                                                                      | `metrics.ts`   | not started               |
-| Public docs search (off in production)                                               | `ai-search.ts` | not started               |
-| The exact models a caller may name                                                   | `models.ts`    | draft, #31                |
-| The commit in `/health`                                                              | `index.ts`     | not started               |
-| Changes since November to modules marked done above                                  | all of them    | not compared line by line |
+| What                                                | TypeScript     | State here                |
+| --------------------------------------------------- | -------------- | ------------------------- |
+| Public docs search (off in production)              | `ai-search.ts` | not started               |
+| The exact models a caller may name                  | `models.ts`    | draft, #31                |
+| Changes since November to modules marked done above | all of them    | not compared line by line |
 
 ## The two rules
 
@@ -134,6 +133,9 @@ From the wiring (this change):
 
 - **`/health`** reports `runtime: "rust"` and the crate version (0.1.5);
   TypeScript reports `version: "1.0.0"` and no runtime.
+- **A streamed answer whose caller left** is measured as far as it went: route,
+  status and latency, with no model or tokens, because its closing chunk was
+  never written.
 - **The whole handler runs in `ctx.waitUntil`.** An ordinary answer still waits
   for the usage meter, the sink enqueue and the idempotency store, so their
   latency (a few ms to the queue; up to the 2 s Servers API timeout when that
@@ -252,7 +254,9 @@ custom_domain = true }]` to `wrangler.toml` here, and remove the `routes`
    with `name = "PERSON_USAGE"`, `class_name = "PersonUsage"` and
    `script_name = "shamwari-gateway"`. Until then this Worker has no binding
    and a signed-in person has the monthly cap. Add the `LIMITS` dataset
-   (`shamwari_limits`) with it.
+   (`shamwari_limits`) with it, and the `METRICS` dataset (`shamwari_gateway`).
+   Deploy with `--tag "$(git rev-parse --short=12 HEAD)"`, so that `/health`
+   names the commit: shamwari's `smoke-production.yml` compares it.
 5. **Turn the sink on**: set `SINK_ENABLED =
 "true"` (or remove it) here.
 6. **Set the secrets** on `shamwari-gateway-rs`: `CHANNEL_WEBHOOK_SECRET`,

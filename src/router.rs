@@ -8,6 +8,7 @@
 //! | `POST /v1/mcp`              | [`crate::mcp::handle_call`]              |
 //! | `/v1/conversations…` (any)  | [`crate::saved_chats::handle`]           |
 //! | `GET /v1/usage`             | [`crate::allowance::handle_usage`]       |
+//! | `GET /v1/profile/missing`   | [`crate::profile::missing_from_profile`] |
 //! | `POST /v1/projects/repositories` | [`crate::repositories::describe_repository`] |
 //! | `POST /v1/projects/github/…` | [`crate::repositories::github_account`] |
 //! | `GET /v1/models`            | [`crate::gateway::handle_models`]        |
@@ -26,7 +27,7 @@
 //!   `/v1/responses` call it in-process for the chat path.
 //! - [`route`] answers such an `Err` `500 internal_error` with the cleaned
 //!   reason (the `try/catch` of the exported `fetch`).
-//! - [`handle_to`] is the exported `fetch`: a CORS preflight answers early, and
+//! - [`serve`] is the exported `fetch`: a CORS preflight answers early, and
 //!   CORS wraps every other response from outside, so a browser sees it on
 //!   errors, the 500 included.
 
@@ -35,6 +36,7 @@ use crate::config::Config;
 use crate::failure::{console, from_error, public_reasons, FailureStep};
 use crate::gateway::Handled;
 use crate::http::{Req, Resp};
+use crate::metrics::Metered;
 use crate::platform::Platform;
 use crate::saved_chats::is_saved_chats_path;
 use crate::sse::{Collect, Out};
@@ -56,6 +58,7 @@ fn health(cfg: &Config) -> Resp {
             "service": "shamwari-gateway",
             "version": VERSION,
             "mind": cfg.mind_available(),
+            "commit": cfg.get(&cfg.commit),
             "runtime": "rust",
         }),
         200,
@@ -100,6 +103,13 @@ pub fn dispatch_to<'a, P: Platform>(
             }),
             ("GET", "/v1/usage") => Ok(match authenticate(p, cfg, &req).await {
                 AuthResult::Ok(auth) => crate::allowance::handle_usage(p, cfg, &req, &auth).await,
+                failed => auth_failure(&failed),
+            }),
+            ("GET", crate::profile::PROFILE_PATH) => Ok(match authenticate(p, cfg, &req).await {
+                AuthResult::Ok(auth) => {
+                    let sign_in = crate::auth::person_session_token(&req, &auth);
+                    crate::profile::missing_from_profile(p, cfg, sign_in.as_deref()).await
+                }
                 failed => auth_failure(&failed),
             }),
             ("POST", path) if path == r::REPOSITORIES_PATH || r::github_action(path).is_some() => {
@@ -164,12 +174,32 @@ impl Out for CorsOut<'_> {
 }
 
 /// The Worker's fetch handler: a CORS preflight answers early, and every other
-/// response carries the CORS headers (the TypeScript `export default`). When
-/// `out` was started, the answer went there and what this returns is unused.
-pub async fn handle_to<P: Platform>(p: &P, cfg: &Config, req: Req, out: &dyn Out) -> Resp {
+/// response carries the CORS headers and is measured (the TypeScript `export
+/// default`). An answer that did not stream goes to `answer`, before it is
+/// measured: a metric never delays a caller.
+pub async fn serve<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    req: Req,
+    out: &dyn Out,
+    answer: impl FnOnce(Resp),
+) {
     if let Some(early) = crate::cors::preflight(cfg, &req) {
-        return early;
+        return answer(early);
     }
+    if !cfg.metrics_binding {
+        return answer(answered(p, cfg, req, out).await);
+    }
+    let metered = Metered::new(p, out, req.path());
+    let res = answered(p, cfg, req, &metered).await;
+    let ttfb_ms = metered.answered();
+    answer(res.clone());
+    metered.record(&res, ttfb_ms).await;
+}
+
+/// The routes, with CORS around them. When `out` was started, the answer went
+/// there and what this returns is unused.
+async fn answered<P: Platform>(p: &P, cfg: &Config, req: Req, out: &dyn Out) -> Resp {
     let with_cors = CorsOut {
         cfg,
         req: &req,
@@ -179,9 +209,13 @@ pub async fn handle_to<P: Platform>(p: &P, cfg: &Config, req: Req, out: &dyn Out
     crate::cors::with_cors(cfg, &req, res)
 }
 
-/// [`handle_to`], with a streamed answer as one body.
+/// [`serve`], with the whole answer at once, a streamed one as one body.
 pub async fn handle<P: Platform>(p: &P, cfg: &Config, req: Req) -> Resp {
     let out = Collect::default();
-    let res = handle_to(p, cfg, req, &out).await;
-    out.take().unwrap_or(res)
+    let mut res = None;
+    serve(p, cfg, req, &out, |r| res = Some(r)).await;
+    let streamed = out.take();
+    streamed
+        .or(res)
+        .unwrap_or_else(|| internal_error("no answer"))
 }
