@@ -113,6 +113,7 @@ function without(v, paths) {
 }
 
 const chat = (body) => ({ messages: [{ role: "user", content: PLAIN_Q }], ...body });
+const plugin = (over) => JSON.stringify({ server: "kweli", id: 1, method: "tools/call", ...over });
 const auth = (key) => ({ Authorization: `Bearer ${key}` });
 const json = { "Content-Type": "application/json" };
 const preflight = (origin) => ({
@@ -136,7 +137,18 @@ const OPEN = [
   { name: "preflight, responses, app origin", method: "OPTIONS", path: "/v1/responses", headers: preflight(SITE) },
   { name: "preflight, chat, other origin", method: "OPTIONS", path: "/v1/chat/completions", headers: preflight(OTHER_ORIGIN) },
   { name: "preflight, chat, no origin", method: "OPTIONS", path: "/v1/chat/completions", headers: preflight(null) },
-  { name: "preflight, models (not a CORS path)", method: "OPTIONS", path: "/v1/models", headers: preflight(SITE) },
+  { name: "preflight, models", method: "OPTIONS", path: "/v1/models", headers: preflight(SITE) },
+  { name: "preflight, usage", method: "OPTIONS", path: "/v1/usage", headers: preflight(SITE) },
+  { name: "preflight, saved chats", method: "OPTIONS", path: "/v1/conversations/x", headers: preflight(SITE) },
+  { name: "preflight, repositories", method: "OPTIONS", path: "/v1/projects/repositories", headers: preflight(SITE) },
+  { name: "preflight, plugins (not a CORS path)", method: "OPTIONS", path: "/v1/mcp", headers: preflight(SITE) },
+  { name: "ready", method: "GET", path: "/ready" },
+  { name: "ready with POST", method: "POST", path: "/ready" },
+  { name: "plugins, no key", method: "GET", path: "/v1/mcp" },
+  { name: "plugin call, no key", method: "POST", path: "/v1/mcp", headers: json, body: "{}" },
+  { name: "plugins with PUT", method: "PUT", path: "/v1/mcp" },
+  { name: "saved chats, no sign-in", method: "GET", path: "/v1/conversations", headers: { Origin: SITE } },
+  { name: "saved chats, a path beside them", method: "GET", path: "/v1/conversationsx" },
   { name: "OPTIONS that is not a preflight", method: "OPTIONS", path: "/v1/chat/completions" },
   { name: "chat, no key, app origin", method: "POST", path: "/v1/chat/completions", headers: { ...json, Origin: SITE }, body: JSON.stringify(chat({})) },
   { name: "chat, no key, other origin", method: "POST", path: "/v1/chat/completions", headers: { ...json, Origin: OTHER_ORIGIN }, body: JSON.stringify(chat({})) },
@@ -153,6 +165,16 @@ const OPEN = [
 const KEYED = KEY
   ? [
       { name: "models", method: "GET", path: "/v1/models", headers: auth(KEY) },
+      { name: "plugins, the list", method: "GET", path: "/v1/mcp", headers: auth(KEY) },
+      { name: "plugin call, its tools", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) }, body: plugin({ method: "tools/list" }) },
+      { name: "plugin call, unknown server", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) }, body: plugin({ server: "nope" }) },
+      { name: "plugin call, a tool not on the list", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) }, body: plugin({ params: { name: "kweli_seed_region", arguments: {} } }) },
+      { name: "plugin call, own information (409)", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) }, body: plugin({ params: { name: "kweli_search_places", arguments: { query: "my payslip" } } }) },
+      { name: "plugin call, a list", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) }, body: "[{}]" },
+      { name: "plugin call, not JSON", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) }, body: "{" },
+      { name: "plugin call, no body", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) } },
+      { name: "plugin call, too large", method: "POST", path: "/v1/mcp", headers: { ...json, ...auth(KEY) }, body: plugin({ params: { q: "é".repeat(20_000) } }) },
+      { name: "saved chats with a key", method: "GET", path: "/v1/conversations", headers: { ...auth(KEY), Origin: SITE } },
       { name: "ground/context", method: "POST", path: "/v1/ground/context", headers: { ...json, ...auth(KEY) }, body: JSON.stringify(chat({})) },
       {
         name: "chat, extractive at r0 (no inference)",

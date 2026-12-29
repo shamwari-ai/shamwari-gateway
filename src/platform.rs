@@ -55,6 +55,20 @@ pub trait Platform {
         Err(format!("no service binding {binding}"))
     }
 
+    /// A typed call (Workers RPC) of a module over its service binding:
+    /// `env.BINDING.method(...args)`. `Err` is a missing binding, a throw, or
+    /// `"timeout"` when nothing came back in `timeout_ms`.
+    async fn call_service(
+        &self,
+        binding: &str,
+        method: &str,
+        args: &[Value],
+        timeout_ms: u32,
+    ) -> Result<Value, String> {
+        let _ = (args, timeout_ms);
+        Err(format!("no service binding {binding}.{method}"))
+    }
+
     /// Run a Workers AI model. `options` is the third argument of `AI.run`
     /// (the AI Gateway options object), never part of the input.
     async fn ai_run(

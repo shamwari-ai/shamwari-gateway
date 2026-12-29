@@ -54,7 +54,7 @@ fn a_preflight_from_the_app_origin_is_answered_with_no_body_on_both_chat_paths()
     let r = preflight(&w, Some("https://evil.example"), "/v1/chat/completions");
     assert_eq!(r.status, 204);
     assert_eq!(r.header("access-control-allow-origin"), None);
-    for path in ["/v1/ground/context", "/v1/models", "/v1/channels/sms"] {
+    for path in ["/v1/ground/context", "/v1/mcp", "/v1/channels/sms"] {
         assert_eq!(preflight(&w, Some(SITE), path).status, 404, "{path}");
     }
     assert!(w.requests().is_empty());
@@ -165,7 +165,8 @@ fn no_other_endpoint_carries_cors_so_a_page_cannot_read_it() {
         ("/v1/ground/context", "POST"),
         ("/v1/channels/sms", "POST"),
         ("/v1/channels/ussd", "POST"),
-        ("/v1/models", "GET"),
+        ("/v1/mcp", "GET"),
+        ("/ready", "GET"),
         ("/nope", "GET"),
     ] {
         let r = w.send(req(method, path, &[("origin", SITE)], "{}"));

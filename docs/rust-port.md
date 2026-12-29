@@ -7,10 +7,9 @@ keeps serving traffic until every route here passes parity, then the
 cutover moves the route, the cron and the queue consumer to this Worker
 in one change.
 
-The original route set is ported. Newer workspace capabilities must also
-reach parity before cutover ([below](#the-cutover)). The Rust MCP catalog
-is authenticated and lists explicit read tools; POST dispatch, its
-privacy and authorization checks, and deployed parity are still outstanding.
+The original route set is ported, and so are plugin calls (`/v1/mcp`), saved
+chats and `/ready`. The TypeScript gateway has gained more since, and that has
+to reach parity before the cutover too: see [what is left](#what-is-left).
 
 ## How it is built
 
@@ -42,6 +41,9 @@ This Worker deploys as `shamwari-gateway-rs` on workers.dev only:
 | Route                       | Handler                                        | TypeScript                       | State |
 | --------------------------- | ---------------------------------------------- | -------------------------------- | ----- |
 | `GET /health` (any method)  | `router.rs`                                    | `index.ts`                       | done  |
+| `GET /ready`                | `ready::handle_ready`                          | `ready.ts`                       | done  |
+| `GET`, `POST /v1/mcp`       | `mcp::handle_list`, `mcp::handle_call`         | `mcp.ts`                         | done  |
+| `/v1/conversations…` (any)  | `saved_chats::handle`                          | `saved-chats.ts`                 | done  |
 | `GET /v1/models`            | `gateway::handle_models`                       | `index.ts`, `models.ts`          | done  |
 | `POST /v1/ground/context`   | `gateway::handle_ground_context`               | `groundContext` in `index.ts`    | done  |
 | `POST /v1/chat/completions` | `gateway::handle_chat`                         | `worker.fetch` in `index.ts`     | done  |
@@ -72,7 +74,28 @@ included.
 | `envelope.rs`, `failure.rs`, `provenance.rs`, `skills.rs`       | `envelope.ts`, `failure.ts`, `provenance.ts`, `skills.ts`                           | done |
 | `core.rs`, `sink.rs`, `probe.rs`                                | `core.ts`, `sink.ts`, `probe.ts`                                                    | done |
 | `responses.rs`, `channels/`                                     | `responses.ts`, `channels/`                                                         | done |
+| `mcp.rs`, `modules.rs`, `ready.rs`, `saved_chats.rs`            | `mcp.ts`, `modules.ts`, `ready.ts`, `saved-chats.ts`                                | done |
 | `worker_entry.rs`                                               | `export default` (`fetch`, `queue`, `scheduled`)                                    | done |
+
+## What is left
+
+Read from the TypeScript gateway at `08ad34b` (2026-12-29). It keeps growing, so
+read it again before the cutover.
+
+| What                                                                 | TypeScript                                     | State here                                                                   |
+| -------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
+| Answers sent as they are written (`stream: true`)                    | `sse.ts`, `gateway.ts`, `responses.ts`         | not started; `Resp` holds a whole body today                                 |
+| Tools in a chat (`tools`, `tool_choice`)                             | `agentic.ts`                                   | not started                                                                  |
+| What a person has used, and their plan's limits (`GET /v1/usage`)    | `allowance.ts`, `plan.ts`, `usage-limits.json` | not started; it needs the `PersonUsage` Durable Object and its stored totals |
+| How much of a long chat is sent, and its summary (`summarise: true`) | `limits.ts`, `memory.ts`                       | not started                                                                  |
+| GitHub repositories (`/v1/projects/repositories`, `…/github/*`)      | `repositories.ts`                              | not started; its CORS paths are here                                         |
+| Weather, events and places in an answer                              | `live.ts`                                      | not started                                                                  |
+| Request metrics and plan-limit counts                                | `metrics.ts`                                   | not started                                                                  |
+| Public docs search (off in production)                               | `ai-search.ts`                                 | not started                                                                  |
+| The sink over the `SERVERS_API` binding, with no key                 | `servers-api.ts`, `sink.ts`                    | still writes to Core                                                         |
+| The exact models a caller may name                                   | `models.ts`                                    | draft, #31                                                                   |
+| The commit in `/health`                                              | `index.ts`                                     | not started                                                                  |
+| Changes since November to modules marked done above                  | all of them                                    | not compared line by line                                                    |
 
 ## The two rules
 
@@ -129,6 +152,13 @@ error=unreadable_message` (no identifiers). TypeScript would send it to
 - **String handling.** The trim in `auth.rs` (the bearer token, the price
   keys) and in the channels' input now uses JavaScript's whitespace set, so
   U+0085 is no longer trimmed and U+FEFF is, as in TypeScript.
+
+From plugin calls and saved chats:
+
+- **A body that is not UTF-8.** TypeScript refuses it on `POST /v1/mcp`
+  (`400 invalid_json`). Here the bytes that are not UTF-8 become U+FFFD before a
+  route sees them, so such a call goes on if it is still JSON.
+- **A key check that fails on KV** stays as below; it applies to these routes too.
 
 From agent A (#24, auth):
 
@@ -206,7 +236,7 @@ custom_domain = true }]` to `wrangler.toml` here, and remove the `routes`
    `max_retries = 5`, `dead_letter_queue = "shamwari-sink-dlq"`) and remove
    `queues.consumers` from `wrangler.jsonc`. A queue has one consumer.
 4. **Turn the sink on** once it has a home (step 5): set `SINK_ENABLED =
-   "true"` (or remove it) here.
+"true"` (or remove it) here.
 5. **Set the secrets** on `shamwari-gateway-rs`: `CHANNEL_WEBHOOK_SECRET`,
    `CHANNEL_API_KEY`, and the Servers API credential, `SERVERS_API_TOKEN` and
    `SERVERS_API_INTERNAL_KEY` (a token and an internal key that both carry the

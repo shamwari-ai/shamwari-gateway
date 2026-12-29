@@ -56,7 +56,9 @@ impl WorkerPlatform {
         for a in args {
             arr.push(a);
         }
-        let out = f.apply(&target, &arr).map_err(js_err)?;
+        // Not `f.apply(...)`: on a service binding every property is a remote
+        // one, so that would ask the other Worker for a method named `apply`.
+        let out = Reflect::apply(&f, &target, &arr).map_err(js_err)?;
         JsFuture::from(js_sys::Promise::resolve(&out))
             .await
             .map_err(js_err)
@@ -65,6 +67,14 @@ impl WorkerPlatform {
 
 fn to_js(v: &Value) -> std::result::Result<JsValue, String> {
     JSON::parse(&v.to_string()).map_err(js_err)
+}
+
+fn from_js(v: &JsValue) -> std::result::Result<Value, String> {
+    let json = JSON::stringify(v)
+        .map_err(js_err)?
+        .as_string()
+        .ok_or("a binding returned a non-serialisable value")?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
 }
 
 impl Platform for WorkerPlatform {
@@ -105,6 +115,29 @@ impl Platform for WorkerPlatform {
         http_response(response).await
     }
 
+    async fn call_service(
+        &self,
+        binding: &str,
+        method: &str,
+        args: &[Value],
+        timeout_ms: u32,
+    ) -> std::result::Result<Value, String> {
+        use futures_util::future::{select, Either};
+        let args = args
+            .iter()
+            .map(to_js)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let timer = worker::Delay::from(std::time::Duration::from_millis(timeout_ms as u64));
+        let call = self.call(binding, method, &args);
+        futures_util::pin_mut!(call);
+        let out = match select(call, timer).await {
+            Either::Left((r, _)) => r?,
+            // The call itself is not cancelled; the gateway stops waiting.
+            Either::Right(_) => return Err("timeout".to_owned()),
+        };
+        from_js(&out)
+    }
+
     async fn ai_run(
         &self,
         model: &str,
@@ -116,11 +149,7 @@ impl Platform for WorkerPlatform {
             args.push(to_js(o)?);
         }
         let out = self.call("AI", "run", &args).await?;
-        let json = JSON::stringify(&out)
-            .map_err(js_err)?
-            .as_string()
-            .ok_or("AI returned a non-serialisable value")?;
-        serde_json::from_str(&json).map_err(|e| e.to_string())
+        from_js(&out)
     }
 
     async fn kv_get(&self, key: &str) -> std::result::Result<Option<String>, String> {
@@ -246,6 +275,7 @@ fn config_from(env: &Env) -> Config {
         workos_jwks_url: b("WORKOS_JWKS_URL"),
         workos_monthly_token_cap: b("WORKOS_MONTHLY_TOKEN_CAP"),
         workos_max_token_age_seconds: b("WORKOS_MAX_TOKEN_AGE_SECONDS"),
+        saved_chats: b("SAVED_CHATS"),
         cors_origins: b("CORS_ORIGINS"),
         embedding_model: b("EMBEDDING_MODEL"),
         ground_top_k: b("GROUND_TOP_K"),

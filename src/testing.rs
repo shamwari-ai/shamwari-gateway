@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 type Responder = Box<dyn Fn(&HttpRequest) -> Option<Result<HttpResponse, String>>>;
+type CallResponder = Box<dyn Fn(&str, &[Value]) -> Option<Result<Value, String>>>;
 type AiResponder = Box<dyn Fn(&str, &Value) -> Option<Result<Value, String>>>;
 
 #[derive(Default)]
@@ -18,6 +19,10 @@ pub struct FakePlatform {
     pub requests: RefCell<Vec<HttpRequest>>,
     /// The binding each `fetch_service` call went over, in order.
     pub services: RefCell<Vec<String>>,
+    /// Answers a typed call (`BINDING.method`). No answer is a missing binding.
+    pub callees: RefCell<Vec<CallResponder>>,
+    /// Every typed call, in order: (`BINDING.method`, arguments).
+    pub calls: RefCell<Vec<(String, Vec<Value>)>>,
     /// Every `AI.run` call: (model, input, options).
     pub ai_calls: RefCell<Vec<(String, Value, Option<Value>)>>,
     pub kv: RefCell<HashMap<String, String>>,
@@ -56,6 +61,14 @@ impl FakePlatform {
         self
     }
 
+    pub fn on_call(
+        &self,
+        f: impl Fn(&str, &[Value]) -> Option<Result<Value, String>> + 'static,
+    ) -> &Self {
+        self.callees.borrow_mut().push(Box::new(f));
+        self
+    }
+
     pub fn on_ai(
         &self,
         f: impl Fn(&str, &Value) -> Option<Result<Value, String>> + 'static,
@@ -79,6 +92,23 @@ impl Platform for FakePlatform {
     async fn fetch_service(&self, binding: &str, req: HttpRequest) -> Result<HttpResponse, String> {
         self.services.borrow_mut().push(binding.to_owned());
         self.fetch(req).await
+    }
+
+    async fn call_service(
+        &self,
+        binding: &str,
+        method: &str,
+        args: &[Value],
+        _timeout_ms: u32,
+    ) -> Result<Value, String> {
+        let name = format!("{binding}.{method}");
+        self.calls.borrow_mut().push((name.clone(), args.to_vec()));
+        for c in self.callees.borrow().iter() {
+            if let Some(out) = c(&name, args) {
+                return out;
+            }
+        }
+        Err(format!("no fake answer for {name}"))
     }
 
     async fn ai_run(
