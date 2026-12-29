@@ -18,6 +18,7 @@ use crate::limits::cap_embedding_text;
 use crate::live::{ask_live, LiveFacts};
 use crate::own_sites::{rank_own_sites, search_own_sites};
 use crate::platform::{within, Platform};
+use crate::plugin_lookup::ask_plugin_lookup;
 use crate::repositories::{
     is_repository, quote_repository, repository_context, ChosenRepository, RepositoryContext,
     REPOSITORY_NOTE,
@@ -316,6 +317,16 @@ where
         }
     };
 
+    // What a built-in plugin's server knows (`plugin_lookup.rs`): the same
+    // gate, in parallel. Never fails.
+    let looked_up = async {
+        if cloud_may_see && scope == Scope::Platform {
+            ask_plugin_lookup(p, messages).await
+        } else {
+            vec![]
+        }
+    };
+
     // The question's vector, for the ranking of our own sites. That ranking
     // and the Ground search need nothing from each other, so neither waits.
     let (have_vector, question_vector) = oneshot::channel::<Option<Vec<f64>>>();
@@ -399,7 +410,8 @@ where
         Ok::<_, ScopeRefusal>(found)
     };
 
-    let (from_sites, found, live) = futures_util::future::join3(from_sites, grounded, live).await;
+    let (from_sites, found, live, looked_up) =
+        futures_util::future::join4(from_sites, grounded, live, looked_up).await;
     let (mut chunks, unavailable, core_needs) = match found? {
         Ok((chunks, needs)) => (chunks, false, needs),
         Err(e) => {
@@ -414,7 +426,9 @@ where
     chunks.extend(from_sites);
 
     // A live fact is the direct answer to what was asked, so it goes first.
-    chunks.splice(0..0, live.chunks);
+    // Then what a plugin's server says about it: asked only when the question
+    // names that plugin's subject.
+    chunks.splice(0..0, live.chunks.into_iter().chain(looked_up));
 
     // The project's repositories (`repositories.rs`), under the same Rule 1
     // gate, and only once Core has agreed that the question is not about the

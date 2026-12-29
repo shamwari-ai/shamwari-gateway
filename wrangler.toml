@@ -69,12 +69,12 @@ binding = "PLUGINS"
 service = "shamwari-plugins"
 props = { caller = "shamwari-gateway" }
 
-# The Projects module (src/repositories.rs): `shamwari-projects` reads the
 # The commit in /health: `wrangler deploy --tag "$(git rev-parse --short=12
 # HEAD)"` names it, and without a tag /health says null.
 [version_metadata]
 binding = "CF_VERSION_METADATA"
 
+# The Projects module (src/repositories.rs): `shamwari-projects` reads the
 # GitHub repositories chosen for a project.
 [[services]]
 binding = "PROJECTS"

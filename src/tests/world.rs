@@ -159,6 +159,15 @@ impl Platform for TestPlatform {
     async fn fetch_service(&self, b: &str, req: HttpRequest) -> Result<HttpResponse, String> {
         self.fake.fetch_service(b, req).await
     }
+    async fn call_service(
+        &self,
+        b: &str,
+        method: &str,
+        args: &[Value],
+        ms: u32,
+    ) -> Result<Value, String> {
+        self.fake.call_service(b, method, args, ms).await
+    }
     async fn fetch_object(
         &self,
         b: &str,
@@ -247,6 +256,8 @@ impl World {
         crate::core::reset_core_breaker();
         crate::ground_store::reset_ground_store_breaker();
         crate::own_sites::reset_own_site_breakers();
+        crate::plugin_skills::reset_plugin_skills_breaker();
+        crate::plugin_lookup::reset_plugin_lookup_breaker();
         let _ = crate::failure::console::take();
 
         let s = Rc::new(RefCell::new(Settings::default()));
