@@ -35,6 +35,7 @@ pub mod keys;
 pub mod lang;
 pub mod limits;
 pub mod mcp;
+pub mod memory;
 pub mod model_router;
 pub mod models;
 pub mod modules;

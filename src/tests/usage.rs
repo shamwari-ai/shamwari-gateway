@@ -251,3 +251,184 @@ fn an_api_key_and_a_worker_with_no_counter_have_nothing_to_show() {
     assert!(w.requests().iter().any(|r| r.url.contains("rollup")));
     assert!(block_on(async { w.p.fake.people.borrow().is_empty() }));
 }
+
+/// A chat longer than the short window: 60 questions and their answers.
+fn long_chat() -> Vec<Value> {
+    (0..60)
+        .flat_map(|i| {
+            [
+                json!({ "role": "user", "content": format!("Question {i} about maize") }),
+                json!({ "role": "assistant", "content": format!("Answer {i}") }),
+            ]
+        })
+        .collect()
+}
+
+fn asks(q: &str) -> Value {
+    json!({ "role": "user", "content": q })
+}
+
+/// One more question about the same thing.
+const WEEDING_Q: &str = "And when do I weed it?";
+
+impl People {
+    fn send(&self, messages: Vec<Value>, extra: Value) -> Resp {
+        let mut body = json!({ "messages": messages });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let bearer = format!("Bearer {}", caller_token());
+        self.w.post_with(
+            "/v1/chat/completions",
+            &body,
+            &[
+                ("Authorization", &bearer),
+                ("Content-Type", "application/json"),
+            ],
+        )
+    }
+    /// The messages of the `i`th completion, and the affinity it was sent with.
+    fn sent(&self, i: usize) -> (Vec<Value>, Option<String>) {
+        let messages = self.w.completions()[i].1["messages"].clone();
+        let to_gateway = self
+            .w
+            .requests()
+            .into_iter()
+            .filter(|r| r.url.starts_with(GATEWAY));
+        let request = to_gateway.into_iter().nth(i).unwrap();
+        let affinity = request
+            .headers
+            .into_iter()
+            .find(|(k, _)| k == "x-session-affinity");
+        (
+            messages.as_array().unwrap().clone(),
+            affinity.map(|(_, v)| v),
+        )
+    }
+}
+
+#[test]
+fn a_long_chat_goes_to_the_model_whole_on_plus_and_pro() {
+    for plan in ["plus", "pro"] {
+        let p = people(json!(plan));
+        let mut chat = long_chat();
+        chat.push(asks(WEEDING_Q));
+        let r = p.send(chat.clone(), json!({}));
+        assert_eq!(r.body_json()["shamwari"]["memory_chars"], 1_080_000);
+        let (mut messages, affinity) = p.sent(0);
+        // What does not change comes first, this question's sources just
+        // before the question.
+        assert_eq!(messages.remove(0)["content"], crate::ground::BASE);
+        let sources = messages.remove(messages.len() - 2);
+        assert_eq!(sources["role"], "system");
+        assert!(sources["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("--- SOURCES ---"));
+        assert_eq!(messages, chat);
+        assert_eq!(affinity.unwrap().len(), 32);
+    }
+}
+
+#[test]
+fn a_long_chat_is_cut_to_the_last_few_messages_on_free_or_a_plan_that_is_not_known() {
+    for plan in [json!("free"), json!("custom")] {
+        let p = people(plan);
+        let mut chat = long_chat();
+        chat.push(asks(WEEDING_Q));
+        let r = p.send(chat, json!({}));
+        assert_eq!(r.body_json()["shamwari"]["memory_chars"], 0);
+        let (messages, affinity) = p.sent(0);
+        assert!(messages.len() <= crate::limits::MAX_MESSAGES + 1);
+        assert_eq!(messages.last(), Some(&asks(WEEDING_Q)));
+        assert_eq!(affinity, None);
+    }
+    // Nothing to tell a caller who is not a signed-in person.
+    let w = World::new();
+    let r = w.chat(PLAIN_Q, json!({})).body_json();
+    assert!(r["shamwari"].get("memory_chars").is_none());
+}
+
+#[test]
+fn an_earlier_personal_question_is_never_sent_whatever_the_plan() {
+    for plan in ["pro", "free"] {
+        let p = people(json!(plan));
+        let mut chat = vec![
+            asks("My salary is 900 dollars, what tax do I pay?"),
+            json!({ "role": "assistant", "content": "The cited passage." }),
+        ];
+        chat.extend(long_chat().into_iter().take(6));
+        chat.push(asks(WEEDING_Q));
+        assert_eq!(p.send(chat, json!({})).status, 200);
+        let sent = json!(p.sent(0).0).to_string();
+        assert!(!sent.contains("900 dollars"));
+        assert!(!sent.contains("The cited passage."));
+        assert!(sent.contains("Question 2 about maize"));
+    }
+}
+
+#[test]
+fn the_last_step_is_sent_the_short_window() {
+    for stream in [false, true] {
+        let p = people(json!("pro"));
+        p.w.settings().gateway_fails = true;
+        let mut chat = long_chat();
+        chat.push(asks(WEEDING_Q));
+        assert_eq!(p.send(chat, json!({ "stream": stream })).status, 200);
+        assert!(p.sent(0).0.len() > 100);
+        let calls = p.w.p.fake.ai_calls.borrow();
+        let last = calls.last().unwrap().1["messages"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(last <= crate::limits::MAX_MESSAGES + 1, "{last}");
+    }
+}
+
+#[test]
+fn a_chat_is_summarised_when_the_device_asks_with_nothing_looked_up_or_kept() {
+    let p = people(json!("pro"));
+    let r = p.send(long_chat(), json!({ "summarise": true, "reach": "r2" }));
+    assert_eq!(r.status, 200);
+    let (messages, _) = p.sent(0);
+    let mut expected = long_chat();
+    expected.push(asks(crate::memory::SUMMARY_REQUEST));
+    assert_eq!(messages[1..], expected);
+    // Not held to the length of an answer on a small screen.
+    assert_eq!(p.w.completions()[0].1["max_tokens"], 2_048);
+    assert!(p.w.core().is_empty());
+    assert_eq!(p.w.embeds(), 0);
+    assert!(!p.w.collections().contains(&"conversations".to_owned()));
+
+    // With no model, better no summary than one of the short window.
+    p.w.settings().gateway_fails = true;
+    p.w.settings().fallback_fails = true;
+    let r = p.send(long_chat(), json!({ "summarise": true }));
+    assert_eq!(r.status, 503);
+    let calls = p.w.p.fake.ai_calls.borrow();
+    assert!(
+        calls.last().unwrap().1["messages"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 100
+    );
+}
+
+#[test]
+fn a_chat_is_not_summarised_on_free_or_when_its_latest_questions_are_personal() {
+    let p = people(json!("free"));
+    let r = p.send(long_chat(), json!({ "summarise": true }));
+    assert_eq!(r.status, 403);
+    assert_eq!(r.body_json(), json!({ "error": "summary_not_available" }));
+
+    let p = people(json!("pro"));
+    let mut chat = long_chat();
+    chat.push(asks(PERSONAL_Q));
+    assert_eq!(p.send(chat, json!({ "summarise": true })).status, 403);
+    assert_eq!(
+        p.send(long_chat(), json!({ "summarise": "yes" })).status,
+        400
+    );
+    assert!(p.w.completions().is_empty());
+}

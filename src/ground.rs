@@ -46,7 +46,11 @@ pub const BASE: &str = "You are Shamwari, an AI companion built in Zimbabwe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroundResult {
     pub chunks: Vec<GroundChunk>,
+    /// The instructions with this question's sources after them.
     pub system_prompt: String,
+    /// The same sources on their own, or empty: a long chat puts them after its
+    /// history (`memory.rs`).
+    pub sources: String,
     pub hit: bool,
     /// Core could not be reached. Distinct from a miss: "Ground has nothing on
     /// this" and "Ground could not be asked" are different statements, and
@@ -60,10 +64,11 @@ pub struct GroundResult {
 }
 
 impl GroundResult {
-    fn ungrounded(unavailable: bool, core_needs_own_information: bool) -> Self {
+    pub(crate) fn ungrounded(unavailable: bool, core_needs_own_information: bool) -> Self {
         GroundResult {
             chunks: vec![],
             system_prompt: BASE.to_owned(),
+            sources: String::new(),
             hit: false,
             unavailable,
             core_needs_own_information,
@@ -95,16 +100,16 @@ pub fn context_line(n: usize, c: &GroundChunk) -> String {
     format!("[{n}] {cite}{eff}{link}\n{}", c.content)
 }
 
-/// [`BASE`] with the passages listed. Called "sources", the word the
+/// The passages, listed for the model. Called "sources", the word the
 /// instructions use: the model never sees our internal name for them.
-pub fn system_prompt(chunks: &[GroundChunk]) -> String {
+pub fn sources(chunks: &[GroundChunk]) -> String {
     let context = chunks
         .iter()
         .enumerate()
         .map(|(i, c)| context_line(i + 1, c))
         .collect::<Vec<_>>()
         .join("\n\n");
-    format!("{BASE}\n\n--- SOURCES ---\n{context}\n--- END SOURCES ---")
+    format!("--- SOURCES ---\n{context}\n--- END SOURCES ---")
 }
 
 fn vector(v: &Value) -> Option<Vec<f64>> {
@@ -339,8 +344,10 @@ where
     if chunks.is_empty() {
         return Ok(GroundResult::ungrounded(unavailable, core_needs));
     }
+    let sources = sources(&chunks);
     Ok(GroundResult {
-        system_prompt: system_prompt(&chunks),
+        system_prompt: format!("{BASE}\n\n{sources}"),
+        sources,
         chunks,
         hit: true,
         unavailable: false,

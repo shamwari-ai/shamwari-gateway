@@ -46,12 +46,15 @@ use crate::extractive::{
     clip, extractive_answer, plain, ExtractiveOptions, EXTRACTIVE_MAX_CHARS, NO_SOURCE_MESSAGE,
 };
 use crate::failure::{console, from_error, public_reasons, FailureStep};
-use crate::ground::{ground, GroundResult};
+use crate::ground::{ground, GroundResult, BASE};
 use crate::http::{Req, Resp};
 use crate::idempotency::{self as idem, Begin, StoredResponse};
 use crate::keys::{permitted_scopes, usage_meter};
 use crate::lang::detect_language;
-use crate::limits::{bound_messages, MAX_MESSAGE_CHARS};
+use crate::limits::{bound_messages, bound_messages_to, MAX_MESSAGE_CHARS};
+use crate::memory::{
+    chat_affinity, device_chars, long_prompt, long_window, remembers_whole_chat, SUMMARY_REQUEST,
+};
 use crate::model_router::{
     apply_reach, is_reach, policy, route, Reach, Reached, DEFAULT_MAX_OUTPUT_TOKENS, REACHES,
 };
@@ -59,6 +62,7 @@ use crate::personal::{
     needs_own_information, without_personal_turns, OWN_INFORMATION_CODE, OWN_INFORMATION_NOTICE,
     OWN_INFORMATION_NOTICE_MIN, OWN_INFORMATION_NOTICE_SHORT,
 };
+use crate::plan::plan_of;
 use crate::platform::Platform;
 use crate::pricing::{estimate_cost_usd, over_quota, PRICE_TABLE_VERSION};
 use crate::responses::{handle_responses, AuthGate, ResponsesOut};
@@ -191,6 +195,8 @@ pub struct Admitted {
     /// `body.messages` as it is read, cut to the window everyone has
     /// (`limits.rs`).
     pub messages: Vec<Message>,
+    /// The conversation as sent, before that cut (`memory.rs`).
+    pub sent: Vec<Message>,
     pub decision: ScopeResolution,
     /// Valid skills from the body; `None` when `skills` was sent but
     /// malformed (the chat endpoint answers 400).
@@ -242,13 +248,13 @@ pub async fn admit<P: Platform>(
             400,
         )));
     };
-    let Some(messages) = normalize_messages(raw) else {
+    let Some(sent) = normalize_messages(raw) else {
         return Ok(Err(Resp::json(
             &json!({ "error": "invalid_messages" }),
             400,
         )));
     };
-    let Ok(messages) = bound_messages(&messages) else {
+    let Ok(messages) = bound_messages(&sent) else {
         return Ok(Err(Resp::json(
             &json!({ "error": "message_too_large", "max": MAX_MESSAGE_CHARS }),
             413,
@@ -294,6 +300,7 @@ pub async fn admit<P: Platform>(
         auth,
         body,
         messages,
+        sent,
         decision,
         skills,
     }))
@@ -504,7 +511,7 @@ fn ground_unavailable(body: Value) -> Resp {
 /// The request fields that identify it for idempotency. A field the caller
 /// did not send is left out (the TypeScript `canonical` drops `undefined`);
 /// one sent as null is kept.
-fn fingerprint_of(a: &Admitted, stream: bool, agentic: bool) -> String {
+fn fingerprint_of(a: &Admitted, stream: bool, summarise: bool, agentic: bool) -> String {
     let mut o = Map::new();
     o.insert("messages".to_owned(), json!(a.messages));
     let tools: &[&str] = if agentic {
@@ -522,6 +529,9 @@ fn fingerprint_of(a: &Admitted, stream: bool, agentic: bool) -> String {
     }
     if stream {
         o.insert("stream".to_owned(), Value::Bool(true));
+    }
+    if summarise {
+        o.insert("summarise".to_owned(), Value::Bool(true));
     }
     idem::fingerprint(&Value::Object(o))
 }
@@ -630,6 +640,18 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         }
     };
 
+    // A chat that has outgrown the model, to be summarised (`memory.rs`).
+    let summarise = match a.body.get("summarise") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Ok(Resp::json(
+                &json!({ "error": "invalid_summarise", "allowed": [true, false] }),
+                400,
+            ))
+        }
+    };
+
     // The public chat stays grounded: tools and a caller's system prompt are
     // for build-mode work only (`agentic.rs`). The scope gate has already run.
     let agentic = agentic_allowed(req, &a.auth, a.decision.scope);
@@ -667,6 +689,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         skills,
         agentic,
         extractive_mode,
+        summarise,
         reach,
         format,
         out: stream.then_some(out),
@@ -682,7 +705,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
     // The key is scoped to the entity and to the whole request: the same key
     // with a different request is a mistake, not a retry.
     let k = idem::storage_key(&a.auth.owner_entity_id, &raw_key);
-    let fp = fingerprint_of(&a, stream, chat.agentic.is_some());
+    let fp = fingerprint_of(&a, stream, summarise, chat.agentic.is_some());
     match idem::begin(p, &k, &fp).await {
         Begin::Conflict => {
             return Ok(Resp::json(
@@ -761,6 +784,8 @@ struct Chat<'a, P> {
     /// `None` on the public chat.
     agentic: Option<Agentic<'a>>,
     extractive_mode: bool,
+    /// The chat is to be summarised, not answered.
+    summarise: bool,
     reach: Option<Reach>,
     format: Option<Format>,
     /// Where the answer is written as it comes, when that was asked for.
@@ -799,7 +824,30 @@ impl<P: Platform> Chat<'_, P> {
         let started = p.now_ms();
         let language = language_of(&a.messages);
 
-        let g = ground_for(p, cfg, self.req, a, language, self.extractive_mode).await?;
+        // The whole chat goes to the model only on a plan that includes it. The
+        // plan was read for the limits a moment ago and is still held.
+        let remembers = if self.agentic.is_none() && has_allowance(cfg, &a.auth) {
+            let sign_in = person_session_token(self.req, &a.auth);
+            Some(remembers_whole_chat(
+                plan_of(p, &a.auth, sign_in.as_deref(), None).await,
+            ))
+        } else {
+            None
+        };
+        // Rule 1: a chat whose latest questions are personal is not summarised
+        // by a model either.
+        if self.summarise && (remembers != Some(true) || a.decision.without_own_information) {
+            return Ok(Resp::json(
+                &json!({ "error": "summary_not_available" }),
+                403,
+            ));
+        }
+
+        let g = if self.summarise {
+            GroundResult::ungrounded(false, false)
+        } else {
+            ground_for(p, cfg, self.req, a, language, self.extractive_mode).await?
+        };
         let rung = Rung {
             auth: &a.auth,
             decision: &a.decision,
@@ -850,15 +898,27 @@ impl<P: Platform> Chat<'_, P> {
         let requested = a.body.get("model").and_then(Value::as_str);
         let routed = apply_reach(route(&a.messages, requested, cfg), self.reach, cfg);
         let target = &routed.target;
-        let to_model = self.conversation(&g);
+        let short = self.conversation(&g);
+        let long = (remembers == Some(true))
+            .then(|| self.whole_chat(&g))
+            .flatten();
         let prompt = Prompt {
-            messages: &to_model,
+            messages: long.as_ref().map_or(&short, |l| &l.messages),
+            affinity: long.as_ref().map(|l| l.affinity.as_str()),
+            // A summary of the short window would lose the rest of the chat:
+            // better none, and the device asks again.
+            last_step: (long.is_some() && !self.summarise).then_some(&short),
             tools: self.agentic.map_or(&[], |t| t.tools),
             tool_choice: self.agentic.and_then(|t| t.tool_choice),
         };
-        let max_tokens = self.reach.map_or(DEFAULT_MAX_OUTPUT_TOKENS, |r| {
-            policy().reach(r).max_output_tokens
-        });
+        // A summary is not an answer on a small screen, so the reach's length
+        // limit is not for it.
+        let max_tokens = self
+            .reach
+            .filter(|_| !self.summarise)
+            .map_or(DEFAULT_MAX_OUTPUT_TOKENS, |r| {
+                policy().reach(r).max_output_tokens
+            });
         let meta = RequestMetadata {
             tier: target.tier,
             scope: a.decision.scope,
@@ -882,15 +942,16 @@ impl<P: Platform> Chat<'_, P> {
             language,
             request_id: &request_id,
             started,
+            remembers,
         };
         match answered {
             Ok(Answer::Whole(result)) => {
-                self.count(&to_model, &result, true).await;
+                self.count(&short, &result, true).await;
                 let (answer, records) = generated.finish(&result);
                 self.record(records).await;
                 Ok(Resp::json(&answer, 200))
             }
-            Ok(Answer::Live(live, out)) => Ok(self.write(*live, out, &generated, &to_model).await),
+            Ok(Answer::Live(live, out)) => Ok(self.write(*live, out, &generated, &short).await),
             Err(e) => {
                 // Every inference path failed. With a Ground hit there is
                 // still a cited answer to give; without one there is nothing
@@ -957,6 +1018,25 @@ impl<P: Platform> Chat<'_, P> {
         }
         out.extend(turns);
         out
+    }
+
+    /// The whole chat, for a plan that has it remembered. `None` when there is
+    /// nothing to send.
+    fn whole_chat(&self, g: &GroundResult) -> Option<LongChat> {
+        let turns = self.a.sent.iter().filter(|m| m.role != Role::System);
+        let mut history =
+            bound_messages_to(&without_personal_turns(turns), long_window(None)).ok()?;
+        if history.is_empty() {
+            return None;
+        }
+        if self.summarise {
+            history.push(Message::new(Role::User, SUMMARY_REQUEST));
+        }
+        let affinity = chat_affinity(&self.a.auth.owner_entity_id, &history);
+        Some(LongChat {
+            messages: long_prompt(with_skills(BASE, self.skills), history, &g.sources),
+            affinity,
+        })
     }
 
     /// Write the answer as the model writes it, then what follows an answer.
@@ -1042,14 +1122,22 @@ impl<P: Platform> Chat<'_, P> {
     /// (never an empty batch).
     async fn record(&self, records: Vec<SinkMessage>) {
         let (p, cfg) = (self.p, self.cfg);
-        let (queued, metered) =
-            split_for_delivery(records, keeps_no_content(self.req.header(CHANNEL_HEADER)));
+        let (queued, metered) = split_for_delivery(
+            records,
+            self.summarise || keeps_no_content(self.req.header(CHANNEL_HEADER)),
+        );
         enqueue(p, cfg, &queued, "sink").await;
         let meter = usage_meter(cfg);
         for m in &metered {
             meter.record(p, cfg, &m.doc).await;
         }
     }
+}
+
+/// A long chat as the model is sent it, and what keeps its calls together.
+struct LongChat {
+    messages: Vec<Message>,
+    affinity: String,
 }
 
 /// What the models gave: the whole answer, or one that is still being written.
@@ -1066,6 +1154,9 @@ struct Generated<'a, P> {
     language: Option<&'static str>,
     request_id: &'a str,
     started: u64,
+    /// Whether the person's plan has their whole chat remembered. `None` when
+    /// the caller is not a signed-in person.
+    remembers: Option<bool>,
 }
 
 impl<P: Platform> Generated<'_, P> {
@@ -1130,6 +1221,22 @@ impl<P: Platform> Generated<'_, P> {
         ];
 
         let tier = crate::model_router::tier_name(target.tier);
+        let mut served_by = json!({
+            "cache_hit": result.cache_hit,
+            "inference_path": result.path.as_str(),
+            "model_served": served,
+            // Surfaced rather than buried in the usage event: a dynamic route
+            // substituting the model is otherwise invisible to the caller.
+            "model_substituted": result.substituted,
+            "latency_ms": latency_ms,
+        });
+        // How much of this chat the device should send next time, in
+        // characters. Zero: the last few messages.
+        if let Some(remembers) = self.remembers {
+            let chars = if remembers { device_chars(None) } else { 0 };
+            served_by["memory_chars"] = json!(chars);
+        }
+        served_by["citations"] = citations_of(&g.chunks);
         let shamwari = shamwari_block(
             json!({
                 "tier": tier,
@@ -1142,17 +1249,7 @@ impl<P: Platform> Generated<'_, P> {
             }),
             &a.decision,
             g,
-            json!({
-                "cache_hit": result.cache_hit,
-                "inference_path": result.path.as_str(),
-                "model_served": served,
-                // Surfaced rather than buried in the usage event: a dynamic
-                // route substituting the model is otherwise invisible to the
-                // caller.
-                "model_substituted": result.substituted,
-                "latency_ms": latency_ms,
-                "citations": citations_of(&g.chunks),
-            }),
+            served_by,
         );
         let mut message = json!({ "role": "assistant", "content": result.text });
         if !result.tool_calls.is_empty() {

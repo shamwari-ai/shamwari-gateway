@@ -67,7 +67,9 @@ const COUNTER_TIMEOUT_MS: u32 = 2_000;
 const KEEP_AFTER_MONTH_MS: i64 = 7 * DAY;
 const MODEL_NAME_MAX: usize = 120;
 
-static LIMITS: LazyLock<Value> = LazyLock::new(|| {
+/// `data/usage-limits.json`: the amounts of each plan, and whose whole chat is
+/// remembered (`memory.rs`).
+pub(crate) static LIMITS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../data/usage-limits.json")).expect("usage-limits.json")
 });
 

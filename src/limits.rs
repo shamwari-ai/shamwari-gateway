@@ -26,13 +26,33 @@ pub const MAX_MESSAGE_CHARS: usize = 8_000;
 /// and does not help the search; Core still gets the whole question.
 pub const MAX_EMBEDDING_CHARS: usize = 2_000;
 
+/// How much of a chat is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub messages: usize,
+    pub chars: usize,
+}
+
 /// The latest question is longer than [`MAX_MESSAGE_CHARS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageTooLarge;
 
 /// Keeps the system messages and the latest question, and drops the oldest
-/// other turns until the rest fits. System messages come first in the result.
+/// other turns until the rest fits the short window, which is everyone's
+/// (`memory.rs` has the long one). System messages come first in the result.
 pub fn bound_messages(messages: &[Message]) -> Result<Vec<Message>, MessageTooLarge> {
+    let short = Window {
+        messages: MAX_MESSAGES,
+        chars: MAX_HISTORY_CHARS,
+    };
+    bound_messages_to(messages, short)
+}
+
+/// [`bound_messages`], for another window.
+pub fn bound_messages_to(
+    messages: &[Message],
+    max: Window,
+) -> Result<Vec<Message>, MessageTooLarge> {
     let latest_question = messages.iter().rposition(|m| m.role == Role::User);
     if latest_question.is_some_and(|i| js::len(&messages[i].content) > MAX_MESSAGE_CHARS) {
         return Err(MessageTooLarge);
@@ -42,22 +62,18 @@ pub fn bound_messages(messages: &[Message]) -> Result<Vec<Message>, MessageTooLa
     let latest = latest_question.or(kept.last().copied());
 
     let len = |i: &usize| js::len(&messages[*i].content);
-    let system_chars: usize = systems.iter().map(len).sum();
-    let fits = |kept: &[usize]| {
-        systems.len() + kept.len() <= MAX_MESSAGES
-            && system_chars + kept.iter().map(len).sum::<usize>() <= MAX_HISTORY_CHARS
-    };
-    while kept.len() > 1 && !fits(&kept) {
+    let mut chars: usize = systems.iter().chain(&kept).map(len).sum();
+    while kept.len() > 1 && (systems.len() + kept.len() > max.messages || chars > max.chars) {
         let Some(oldest) = kept.iter().position(|&i| Some(i) != latest) else {
             break;
         };
-        kept.remove(oldest);
+        chars -= len(&kept.remove(oldest));
         // An answer with no question in front of it is not useful context.
         if kept
             .first()
             .is_some_and(|&i| messages[i].role == Role::Assistant && Some(i) != latest)
         {
-            kept.remove(0);
+            chars -= len(&kept.remove(0));
         }
     }
     Ok(systems
