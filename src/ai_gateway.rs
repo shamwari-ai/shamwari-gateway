@@ -50,6 +50,9 @@ pub struct Prompt<'a> {
     /// short window. That step has little time left, and a long prompt may be
     /// what the first one ran out of time on.
     pub last_step: Option<&'a [Message]>,
+    /// The prompt holds something only this person may see, so AI Gateway keeps
+    /// no copy of the answer.
+    pub skip_cache: bool,
 }
 
 impl<'a, M: AsRef<[Message]> + ?Sized> From<&'a M> for Prompt<'a> {
@@ -60,6 +63,7 @@ impl<'a, M: AsRef<[Message]> + ?Sized> From<&'a M> for Prompt<'a> {
             tool_choice: None,
             affinity: None,
             last_step: None,
+            skip_cache: false,
         }
     }
 }
@@ -276,7 +280,7 @@ pub fn gateway_request(
         ("cf-aig-collect-log".to_owned(), "true".to_owned()),
         ("cf-aig-collect-log-payload".to_owned(), "false".to_owned()),
     ];
-    if skip_cache {
+    if skip_cache || prompt.skip_cache {
         headers.push(("cf-aig-skip-cache".to_owned(), "true".to_owned()));
     }
     if let Some(affinity) = prompt.affinity {

@@ -544,6 +544,7 @@ mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         assert!(r.hit);
@@ -573,6 +574,7 @@ mod tests {
             Some("en"),
             Some(TOKEN),
             false,
+            None,
         ))
         .unwrap();
         for r in p.requests.borrow().iter() {
@@ -601,6 +603,7 @@ mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         assert!(!r.hit);
@@ -625,6 +628,7 @@ mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         assert!(r.chunks.is_empty());
@@ -902,6 +906,7 @@ mod tests {
                 Some("en"),
                 Some(TOKEN),
                 extractive,
+                None,
             ))
             .unwrap();
             assert_eq!(p.requests.borrow()[0].timeout_ms, Some(want));
@@ -934,6 +939,7 @@ mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         assert!(p
@@ -967,6 +973,7 @@ mod tests {
             Some("en"),
             Some(TOKEN),
             false,
+            None,
         ))
         .unwrap();
         assert!(r.hit);
@@ -999,6 +1006,7 @@ mod tests {
             Some("en"),
             Some(TOKEN),
             false,
+            None,
         ))
         .unwrap();
         assert!(!r.hit);

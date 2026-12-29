@@ -189,6 +189,15 @@ impl Platform for WorkerPlatform {
         http_response(answer.await.map_err(|e| e.to_string())?).await
     }
 
+    async fn take_slot(&self, limiter: &str, key: &str) -> std::result::Result<bool, String> {
+        if self.binding(limiter).is_none() {
+            return Ok(false);
+        }
+        let asked = to_js(&serde_json::json!({ "key": key }))?;
+        let got = from_js(&self.call(limiter, "limit", &[asked]).await?)?;
+        Ok(got.get("success") == Some(&Value::Bool(true)))
+    }
+
     async fn write_point(&self, dataset: &str, point: &Value) {
         if self.binding(dataset).is_none() {
             return;

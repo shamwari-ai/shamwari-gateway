@@ -8,6 +8,8 @@
 //! | `POST /v1/mcp`              | [`crate::mcp::handle_call`]              |
 //! | `/v1/conversations…` (any)  | [`crate::saved_chats::handle`]           |
 //! | `GET /v1/usage`             | [`crate::allowance::handle_usage`]       |
+//! | `POST /v1/projects/repositories` | [`crate::repositories::describe_repository`] |
+//! | `POST /v1/projects/github/…` | [`crate::repositories::github_account`] |
 //! | `GET /v1/models`            | [`crate::gateway::handle_models`]        |
 //! | `POST /v1/ground/context`   | [`crate::gateway::handle_ground_context`] |
 //! | `POST /v1/channels/sms`     | [`crate::gateway::handle_sms`]           |
@@ -80,6 +82,7 @@ pub fn dispatch_to<'a, P: Platform>(
 ) -> Dispatched<'a> {
     Box::pin(async move {
         use crate::gateway as g;
+        use crate::repositories as r;
         let path = req.path();
         match (req.method.as_str(), path.as_str()) {
             (_, "/health") => Ok(health(cfg)),
@@ -99,6 +102,15 @@ pub fn dispatch_to<'a, P: Platform>(
                 AuthResult::Ok(auth) => crate::allowance::handle_usage(p, cfg, &req, &auth).await,
                 failed => auth_failure(&failed),
             }),
+            ("POST", path) if path == r::REPOSITORIES_PATH || r::github_action(path).is_some() => {
+                Ok(match authenticate(p, cfg, &req).await {
+                    AuthResult::Ok(auth) => match r::github_action(path) {
+                        Some(action) => r::github_account(p, &req, &auth, action).await,
+                        None => r::describe_repository(p, &req, &auth).await,
+                    },
+                    failed => auth_failure(&failed),
+                })
+            }
             ("GET", "/v1/models") => g::handle_models(p, cfg, &req).await,
             ("POST", "/v1/ground/context") => g::handle_ground_context(p, cfg, &req).await,
             ("POST", "/v1/channels/sms") => g::handle_sms(p, cfg, &req).await,

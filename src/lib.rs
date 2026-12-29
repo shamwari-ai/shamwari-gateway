@@ -48,6 +48,7 @@ pub mod pricing;
 pub mod probe;
 pub mod provenance;
 pub mod ready;
+pub mod repositories;
 pub mod responses;
 pub mod router;
 pub mod saved_chats;

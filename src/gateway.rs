@@ -46,7 +46,7 @@ use crate::extractive::{
     clip, extractive_answer, plain, ExtractiveOptions, EXTRACTIVE_MAX_CHARS, NO_SOURCE_MESSAGE,
 };
 use crate::failure::{console, from_error, public_reasons, FailureStep};
-use crate::ground::{ground, GroundResult, BASE};
+use crate::ground::{ground, Chosen, GroundResult, BASE};
 use crate::http::{Req, Resp};
 use crate::idempotency::{self as idem, Begin, StoredResponse};
 use crate::keys::{permitted_scopes, usage_meter};
@@ -65,6 +65,10 @@ use crate::personal::{
 use crate::plan::plan_of;
 use crate::platform::Platform;
 use crate::pricing::{estimate_cost_usd, over_quota, PRICE_TABLE_VERSION};
+use crate::repositories::{
+    is_repository, may_choose, not_read, parse_repositories, ChosenRepository, NotRead,
+    RepositoryContext, REPOSITORIES_MAX,
+};
 use crate::responses::{handle_responses, AuthGate, ResponsesOut};
 use crate::scope::{resolve_scope, Capability, Destination, ScopeInput, ScopeResolution};
 use crate::sink::{
@@ -325,7 +329,12 @@ async fn ground_for<P: Platform>(
     a: &Admitted,
     language: Option<&str>,
     extractive: bool,
+    repositories: &[ChosenRepository],
 ) -> Result<GroundResult, String> {
+    let chosen = (!repositories.is_empty()).then_some(Chosen {
+        repositories,
+        auth: &a.auth,
+    });
     let person_token = person_session_token(req, &a.auth);
     ground(
         p,
@@ -337,6 +346,7 @@ async fn ground_for<P: Platform>(
         language,
         person_token.as_deref(),
         extractive,
+        chosen,
     )
     .await
     .map_err(|e| e.to_string())
@@ -365,7 +375,7 @@ pub async fn handle_ground_context<P: Platform>(p: &P, cfg: &Config, req: &Req) 
     let request_id = random_uuid(p);
     let started = p.now_ms();
     let language = language_of(&a.messages);
-    let g = ground_for(p, cfg, req, &a, language, false).await?;
+    let g = ground_for(p, cfg, req, &a, language, false, &[]).await?;
     let latency_ms = p.now_ms().saturating_sub(started);
 
     // Metered, but no conversation document. The gateway never sees the
@@ -416,6 +426,8 @@ struct Rung<'a> {
     request_id: &'a str,
     started: u64,
     reach: Option<Reach>,
+    /// The chosen repositories the answer was written without.
+    unread: Option<Value>,
 }
 
 /// The extractive rung: the cited passage from Ground, with no generation.
@@ -477,15 +489,18 @@ async fn extractive_response<P: Platform>(
         }),
         r.decision,
         r.g,
-        json!({
-            "cache_hit": false,
-            "inference_path": "extractive",
-            "reach": reach,
-            "degraded": degraded,
-            "truncated": truncated,
-            "latency_ms": latency_ms,
-            "citations": citations_of(used),
-        }),
+        with_unread(
+            json!({
+                "cache_hit": false,
+                "inference_path": "extractive",
+                "reach": reach,
+                "degraded": degraded,
+                "truncated": truncated,
+                "latency_ms": latency_ms,
+                "citations": citations_of(used),
+            }),
+            r.unread.clone(),
+        ),
     );
     Resp::json(
         &json!({
@@ -503,6 +518,14 @@ async fn extractive_response<P: Platform>(
     )
 }
 
+/// `shamwari.repositories`, last in the block, when any were chosen.
+fn with_unread(mut tail: Value, unread: Option<Value>) -> Value {
+    if let Some(unread) = unread {
+        tail["repositories"] = json!({ "unread": unread });
+    }
+    tail
+}
+
 /// `"Ground could not be asked"`, with the wait before a retry.
 fn ground_unavailable(body: Value) -> Resp {
     with_header(Resp::json(&body, 503), "retry-after", "30")
@@ -511,7 +534,13 @@ fn ground_unavailable(body: Value) -> Resp {
 /// The request fields that identify it for idempotency. A field the caller
 /// did not send is left out (the TypeScript `canonical` drops `undefined`);
 /// one sent as null is kept.
-fn fingerprint_of(a: &Admitted, stream: bool, summarise: bool, agentic: bool) -> String {
+fn fingerprint_of(
+    a: &Admitted,
+    stream: bool,
+    summarise: bool,
+    repositories: &[ChosenRepository],
+    agentic: bool,
+) -> String {
     let mut o = Map::new();
     o.insert("messages".to_owned(), json!(a.messages));
     let tools: &[&str] = if agentic {
@@ -532,6 +561,9 @@ fn fingerprint_of(a: &Admitted, stream: bool, summarise: bool, agentic: bool) ->
     }
     if summarise {
         o.insert("summarise".to_owned(), Value::Bool(true));
+    }
+    if !repositories.is_empty() {
+        o.insert("repositories".to_owned(), json!(repositories));
     }
     idem::fingerprint(&Value::Object(o))
 }
@@ -665,6 +697,29 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
             403,
         ));
     }
+    let Some(repositories) = parse_repositories(a.body.get("repositories")) else {
+        return Ok(Resp::json(
+            &json!({
+                "error": "invalid_repositories",
+                "max": REPOSITORIES_MAX,
+                "hint": "repositories is a list of {repository, repository_id}",
+            }),
+            400,
+        ));
+    };
+    if !repositories.is_empty() {
+        if !may_choose(&a.auth) {
+            return Ok(Resp::json(&json!({ "error": "sign_in_required" }), 403));
+        }
+        // A repository's text is written by other people. It must never sit in
+        // a prompt that can call tools.
+        if agentic {
+            return Ok(Resp::json(
+                &json!({ "error": "repositories_not_with_tools" }),
+                400,
+            ));
+        }
+    }
     let agentic = match agentic.then(|| parse_tools(tools, tool_choice)) {
         None => None,
         Some(Ok(tools)) => Some(Agentic { tools, tool_choice }),
@@ -688,6 +743,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         a: &a,
         skills,
         agentic,
+        repositories: &repositories,
         extractive_mode,
         summarise,
         reach,
@@ -705,7 +761,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
     // The key is scoped to the entity and to the whole request: the same key
     // with a different request is a mistake, not a retry.
     let k = idem::storage_key(&a.auth.owner_entity_id, &raw_key);
-    let fp = fingerprint_of(&a, stream, summarise, chat.agentic.is_some());
+    let fp = fingerprint_of(&a, stream, summarise, &repositories, chat.agentic.is_some());
     match idem::begin(p, &k, &fp).await {
         Begin::Conflict => {
             return Ok(Resp::json(
@@ -783,6 +839,8 @@ struct Chat<'a, P> {
     skills: &'a [AppliedSkill],
     /// `None` on the public chat.
     agentic: Option<Agentic<'a>>,
+    /// The GitHub repositories of the project this chat is in.
+    repositories: &'a [ChosenRepository],
     extractive_mode: bool,
     /// The chat is to be summarised, not answered.
     summarise: bool,
@@ -846,7 +904,16 @@ impl<P: Platform> Chat<'_, P> {
         let g = if self.summarise {
             GroundResult::ungrounded(false, false)
         } else {
-            ground_for(p, cfg, self.req, a, language, self.extractive_mode).await?
+            ground_for(
+                p,
+                cfg,
+                self.req,
+                a,
+                language,
+                self.extractive_mode,
+                self.repositories,
+            )
+            .await?
         };
         let rung = Rung {
             auth: &a.auth,
@@ -856,6 +923,7 @@ impl<P: Platform> Chat<'_, P> {
             request_id: &request_id,
             started,
             reach: self.reach,
+            unread: self.unread(&g),
         };
 
         if self.extractive_mode {
@@ -907,6 +975,8 @@ impl<P: Platform> Chat<'_, P> {
             affinity: long.as_ref().map(|l| l.affinity.as_str()),
             // A summary of the short window would lose the rest of the chat:
             // better none, and the device asks again.
+            // A repository's text may be private.
+            skip_cache: !self.repositories.is_empty(),
             last_step: (long.is_some() && !self.summarise).then_some(&short),
             tools: self.agentic.map_or(&[], |t| t.tools),
             tool_choice: self.agentic.and_then(|t| t.tool_choice),
@@ -958,7 +1028,11 @@ impl<P: Platform> Chat<'_, P> {
                 // honest to say, so the failure stands, as a 503 the caller
                 // can retry (with when), not a 500: nothing is wrong with the
                 // request, the models are just not answering.
-                if !g.hit {
+                // A repository's text is not a vetted passage, so it is never
+                // given word for word as the answer.
+                let mut vetted = g.chunks.clone();
+                vetted.retain(|c| !is_repository(c));
+                if vetted.is_empty() {
                     // Say WHY, all the way to the app: each step's reason
                     // (cleaned, failure.rs) and the request id that finds this
                     // in the logs.
@@ -988,9 +1062,43 @@ impl<P: Platform> Chat<'_, P> {
                     ));
                 }
                 console::error(&format!("inference unavailable, answering from Ground {e}"));
+                // Written without any repository, so all of them are named.
+                let none = RepositoryContext {
+                    unread: not_read(self.repositories, NotRead::Unavailable),
+                    ..Default::default()
+                };
+                let g = GroundResult {
+                    chunks: vetted,
+                    repositories: Some(none),
+                    ..g.clone()
+                };
+                let rung = Rung {
+                    g: &g,
+                    unread: self.unread(&g),
+                    ..rung
+                };
                 return Ok(self.whole(extractive_response(p, cfg, &rung, true).await));
             }
         }
+    }
+
+    /// Never silent about a repository that was not read: the answer is then
+    /// without it. `None` when none were chosen.
+    fn unread(&self, g: &GroundResult) -> Option<Value> {
+        if self.repositories.is_empty() || self.summarise {
+            return None;
+        }
+        Some(match &g.repositories {
+            Some(read) => json!(read.unread),
+            None => {
+                let why = if self.extractive_mode {
+                    NotRead::Unavailable
+                } else {
+                    NotRead::OwnInformation
+                };
+                json!(not_read(self.repositories, why))
+            }
+        })
     }
 
     /// What the model is sent. Only reached when the request is not personal
@@ -1124,7 +1232,9 @@ impl<P: Platform> Chat<'_, P> {
         let (p, cfg) = (self.p, self.cfg);
         let (queued, metered) = split_for_delivery(
             records,
-            self.summarise || keeps_no_content(self.req.header(CHANNEL_HEADER)),
+            self.summarise
+                || !self.repositories.is_empty()
+                || keeps_no_content(self.req.header(CHANNEL_HEADER)),
         );
         enqueue(p, cfg, &queued, "sink").await;
         let meter = usage_meter(cfg);
@@ -1237,6 +1347,7 @@ impl<P: Platform> Generated<'_, P> {
             served_by["memory_chars"] = json!(chars);
         }
         served_by["citations"] = citations_of(&g.chunks);
+        let served_by = with_unread(served_by, self.chat.unread(g));
         let shamwari = shamwari_block(
             json!({
                 "tier": tier,

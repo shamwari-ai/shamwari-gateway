@@ -79,7 +79,8 @@ included.
 | `core.rs`, `sink.rs`, `probe.rs`                                | `core.ts`, `sink.ts`, `probe.ts`                                                    | done |
 | `responses.rs`, `channels/`                                     | `responses.ts`, `channels/`                                                         | done |
 | `allowance.rs`, `plan.rs`, `limits.rs`, `memory.rs`             | `allowance.ts`, `plan.ts`, `limits.ts`, `memory.ts`                                 | done |
-| `live.rs`, `mcp.rs`, `modules.rs`, `ready.rs`, `saved_chats.rs` | `live.ts`, `mcp.ts`, `modules.ts`, `ready.ts`, `saved-chats.ts`                     | done |
+| `live.rs`, `repositories.rs`                                    | `live.ts`, `repositories.ts`                                                        | done |
+| `mcp.rs`, `modules.rs`, `ready.rs`, `saved_chats.rs`            | `mcp.ts`, `modules.ts`, `ready.ts`, `saved-chats.ts`                                | done |
 | `worker_entry.rs`                                               | `export default` (`fetch`, `queue`, `scheduled`)                                    | done |
 
 ## What is left
@@ -87,16 +88,15 @@ included.
 Read from the TypeScript gateway at `d94c6b1` (2026-12-29). It keeps growing, so
 read it again before the cutover.
 
-| What                                                                                 | TypeScript                  | State here                           |
-| ------------------------------------------------------------------------------------ | --------------------------- | ------------------------------------ |
-| Which details a person has still to give (`GET /v1/profile/missing`, new 2026-12-29) | `profile.ts`                | not started                          |
-| GitHub repositories (`/v1/projects/repositories`, `…/github/*`)                      | `repositories.ts`           | not started; its CORS paths are here |
-| Request metrics                                                                      | `metrics.ts`                | not started                          |
-| Public docs search (off in production)                                               | `ai-search.ts`              | not started                          |
-| The sink over the `SERVERS_API` binding, with no key                                 | `servers-api.ts`, `sink.ts` | still writes to Core                 |
-| The exact models a caller may name                                                   | `models.ts`                 | draft, #31                           |
-| The commit in `/health`                                                              | `index.ts`                  | not started                          |
-| Changes since November to modules marked done above                                  | all of them                 | not compared line by line            |
+| What                                                                                 | TypeScript                  | State here                |
+| ------------------------------------------------------------------------------------ | --------------------------- | ------------------------- |
+| Which details a person has still to give (`GET /v1/profile/missing`, new 2026-12-29) | `profile.ts`                | not started               |
+| Request metrics                                                                      | `metrics.ts`                | not started               |
+| Public docs search (off in production)                                               | `ai-search.ts`              | not started               |
+| The sink over the `SERVERS_API` binding, with no key                                 | `servers-api.ts`, `sink.ts` | still writes to Core      |
+| The exact models a caller may name                                                   | `models.ts`                 | draft, #31                |
+| The commit in `/health`                                                              | `index.ts`                  | not started               |
+| Changes since November to modules marked done above                                  | all of them                 | not compared line by line |
 
 ## The two rules
 

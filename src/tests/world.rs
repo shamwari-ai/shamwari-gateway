@@ -167,6 +167,9 @@ impl Platform for TestPlatform {
     ) -> Result<HttpResponse, String> {
         self.fake.fetch_object(b, name, req).await
     }
+    async fn take_slot(&self, limiter: &str, key: &str) -> Result<bool, String> {
+        self.fake.take_slot(limiter, key).await
+    }
     async fn write_point(&self, dataset: &str, point: &Value) {
         self.fake.write_point(dataset, point).await
     }
