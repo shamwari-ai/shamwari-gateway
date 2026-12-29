@@ -387,6 +387,13 @@ fn config_from(env: &Env) -> Config {
         person_usage_binding: env
             .durable_object(crate::allowance::PERSON_USAGE_BINDING)
             .is_ok(),
+        metrics_binding: WorkerPlatform { env: env.clone() }
+            .binding(crate::metrics::METRICS_BINDING)
+            .is_some(),
+        commit: env
+            .get_binding::<worker::WorkerVersionMetadata>("CF_VERSION_METADATA")
+            .ok()
+            .map(|v| v.tag()),
         workos_client_id: b("WORKOS_CLIENT_ID"),
         workos_issuer: b("WORKOS_ISSUER"),
         workos_audience: b("WORKOS_AUDIENCE"),
@@ -441,8 +448,7 @@ async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<R
     ctx.wait_until(async move {
         let platform = WorkerPlatform { env: env.clone() };
         let cfg = config_from(&env);
-        let res = router::handle_to(&platform, &cfg, req, &out).await;
-        out.answer(res, false);
+        router::serve(&platform, &cfg, req, &out, |res| out.answer(res, false)).await;
     });
     match answered.await {
         Ok((res, false)) => to_response(res),

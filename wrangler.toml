@@ -6,8 +6,10 @@
 # - no route (api.shamwari.ai stays on the TypeScript Worker);
 # - no cron (the weekly probe would run twice);
 # - no queue consumer (a queue has one consumer; the TypeScript one drains it);
-# - SINK_ENABLED = "false", so parity traffic never writes to shamwari-sink.
-# The cutover PR adds the route, the cron and the consumer, and removes them
+# - SINK_ENABLED = "false", so parity traffic never writes to shamwari-sink;
+# - no METRICS dataset, so parity traffic is not counted as people's.
+# The cutover PR adds the route, the cron, the consumer and the dataset (binding
+# METRICS, dataset shamwari_gateway), and removes the first three
 # from shamwari/gateway/wrangler.jsonc in the same change.
 name = "shamwari-gateway-rs"
 # workers-rs compiles to wasm32; worker-build writes the JS shim wrangler deploys.
@@ -68,6 +70,11 @@ service = "shamwari-plugins"
 props = { caller = "shamwari-gateway" }
 
 # The Projects module (src/repositories.rs): `shamwari-projects` reads the
+# The commit in /health: `wrangler deploy --tag "$(git rev-parse --short=12
+# HEAD)"` names it, and without a tag /health says null.
+[version_metadata]
+binding = "CF_VERSION_METADATA"
+
 # GitHub repositories chosen for a project.
 [[services]]
 binding = "PROJECTS"

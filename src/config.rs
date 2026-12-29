@@ -28,6 +28,12 @@ pub struct Config {
     /// True when the Worker has the `PERSON_USAGE` Durable Object binding.
     /// Without it a signed-in person keeps the monthly cap.
     pub person_usage_binding: bool,
+    /// True when the Worker has the `METRICS` Analytics Engine binding
+    /// (`metrics.rs`).
+    pub metrics_binding: bool,
+    /// The commit this was built from, as `wrangler deploy --tag` named it.
+    /// Absent when it was deployed another way.
+    pub commit: Option<String>,
     pub workos_client_id: Option<String>,
     pub workos_issuer: Option<String>,
     pub workos_audience: Option<String>,

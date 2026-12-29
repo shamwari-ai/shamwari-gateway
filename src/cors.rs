@@ -45,8 +45,9 @@ const POST_PATHS: [&str; 8] = [
     "/v1/projects/github/repositories",
     "/v1/projects/github/remove",
 ];
-/// What the signed-in person has used, and the models they may choose.
-const GET_PATHS: [&str; 2] = ["/v1/usage", "/v1/models"];
+/// What the signed-in person has used, the models they may choose, and which
+/// details they have still to give.
+const GET_PATHS: [&str; 3] = ["/v1/usage", "/v1/models", crate::profile::PROFILE_PATH];
 
 /// The methods a page may use on `path`, or `None` when CORS is not for it.
 fn methods_for(path: &str) -> Option<&'static str> {
@@ -195,6 +196,7 @@ mod tests {
         for (path, methods) in [
             ("/v1/models", "GET, OPTIONS"),
             ("/v1/usage", "GET, OPTIONS"),
+            ("/v1/profile/missing", "GET, OPTIONS"),
             ("/v1/conversations", "GET, POST, PATCH, DELETE, OPTIONS"),
             (
                 "/v1/conversations/x/messages",
