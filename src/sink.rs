@@ -44,7 +44,7 @@ pub fn billing_period(ms: u64) -> String {
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -890,6 +890,7 @@ mod tests {
             text: "Section 48 protects the right to life.".into(),
             input_tokens: 120,
             output_tokens: 9,
+            cached_tokens: 0,
             cache_hit: false,
             provider: "workers-ai".into(),
             model: "@cf/zai-org/glm-5.3".into(),

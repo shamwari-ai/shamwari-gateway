@@ -109,6 +109,23 @@ pub trait Platform {
         Err(format!("no service binding {binding}"))
     }
 
+    /// A request to the Durable Object of `binding` that is named `name`.
+    async fn fetch_object(
+        &self,
+        binding: &str,
+        name: &str,
+        req: HttpRequest,
+    ) -> Result<HttpResponse, String> {
+        let _ = (name, req);
+        Err(format!("no durable object binding {binding}"))
+    }
+
+    /// One data point for an Analytics Engine dataset (`writeDataPoint`).
+    /// Nothing waits for it, and a missing binding is no error.
+    async fn write_point(&self, dataset: &str, point: &Value) {
+        let _ = (dataset, point);
+    }
+
     /// A typed call (Workers RPC) of a module over its service binding:
     /// `env.BINDING.method(...args)`. `Err` is a missing binding, a throw, or
     /// `"timeout"` when nothing came back in `timeout_ms`.

@@ -7,6 +7,7 @@
 //! | `GET /v1/mcp`               | [`crate::mcp::handle_list`]              |
 //! | `POST /v1/mcp`              | [`crate::mcp::handle_call`]              |
 //! | `/v1/conversations…` (any)  | [`crate::saved_chats::handle`]           |
+//! | `GET /v1/usage`             | [`crate::allowance::handle_usage`]       |
 //! | `GET /v1/models`            | [`crate::gateway::handle_models`]        |
 //! | `POST /v1/ground/context`   | [`crate::gateway::handle_ground_context`] |
 //! | `POST /v1/channels/sms`     | [`crate::gateway::handle_sms`]           |
@@ -92,6 +93,10 @@ pub fn dispatch_to<'a, P: Platform>(
                     crate::mcp::handle_list(p, &req, &auth).await
                 }
                 AuthResult::Ok(auth) => crate::mcp::handle_call(p, &req, &auth).await,
+                failed => auth_failure(&failed),
+            }),
+            ("GET", "/v1/usage") => Ok(match authenticate(p, cfg, &req).await {
+                AuthResult::Ok(auth) => crate::allowance::handle_usage(p, cfg, &req, &auth).await,
                 failed => auth_failure(&failed),
             }),
             ("GET", "/v1/models") => g::handle_models(p, cfg, &req).await,

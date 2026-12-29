@@ -15,7 +15,9 @@
 //!    ([`provenance`]).
 
 pub mod agentic;
+
 pub mod ai_gateway;
+pub mod allowance;
 pub mod auth;
 pub mod channels;
 pub mod config;
@@ -38,6 +40,7 @@ pub mod models;
 pub mod modules;
 pub mod own_sites;
 pub mod personal;
+pub mod plan;
 pub mod platform;
 pub mod pricing;
 pub mod probe;

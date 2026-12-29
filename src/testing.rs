@@ -1,6 +1,7 @@
 //! A scripted [`Platform`] for tests: every port's tests use this one, so the
 //! runtime is faked the same way everywhere.
 
+use crate::allowance::{count_or_read, UsageState, UsageStorage};
 use crate::platform::{AiOutput, HttpRequest, HttpResponse, Platform, StreamedResponse};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -38,6 +39,33 @@ pub struct FakePlatform {
     pub queue: RefCell<Vec<Value>>,
     pub secrets: RefCell<HashMap<String, String>>,
     pub now: RefCell<u64>,
+    /// Each person's usage object, by the name it was asked for.
+    pub people: RefCell<HashMap<String, PersonStore>>,
+    /// The usage objects do not answer.
+    pub people_down: Cell<bool>,
+    /// Every Analytics Engine data point: (dataset, point).
+    pub points: RefCell<Vec<(String, Value)>>,
+}
+
+/// The storage of one person's usage object.
+#[derive(Debug, Clone, Default)]
+pub struct PersonStore {
+    pub state: RefCell<Option<UsageState>>,
+    pub alarm: Cell<Option<i64>>,
+}
+
+impl UsageStorage for PersonStore {
+    async fn get(&self) -> Result<Option<UsageState>, String> {
+        Ok(self.state.borrow().clone())
+    }
+    async fn put(&self, state: &UsageState) -> Result<(), String> {
+        *self.state.borrow_mut() = Some(state.clone());
+        Ok(())
+    }
+    async fn set_alarm(&self, at: i64) -> Result<(), String> {
+        self.alarm.set(Some(at));
+        Ok(())
+    }
 }
 
 impl FakePlatform {
@@ -134,6 +162,28 @@ impl Platform for FakePlatform {
     async fn fetch_service(&self, binding: &str, req: HttpRequest) -> Result<HttpResponse, String> {
         self.services.borrow_mut().push(binding.to_owned());
         self.fetch(req).await
+    }
+
+    async fn fetch_object(
+        &self,
+        _binding: &str,
+        name: &str,
+        req: HttpRequest,
+    ) -> Result<HttpResponse, String> {
+        if self.people_down.get() {
+            return Err("down".into());
+        }
+        let store = self.people.borrow().get(name).cloned().unwrap_or_default();
+        let now = self.now_ms() as i64;
+        let out = count_or_read(&store, now, req.body.as_deref()).await;
+        self.people.borrow_mut().insert(name.to_owned(), store);
+        out
+    }
+
+    async fn write_point(&self, dataset: &str, point: &Value) {
+        self.points
+            .borrow_mut()
+            .push((dataset.to_owned(), point.clone()));
     }
 
     async fn call_service(

@@ -1,6 +1,7 @@
 //! The Cloudflare Workers entry point: the only module that touches the
 //! runtime. Everything it calls is plain Rust over [`Platform`].
 
+use crate::allowance::{UsageState, UsageStorage};
 use crate::config::Config;
 use crate::failure::console;
 use crate::http::{Req, Resp};
@@ -16,8 +17,9 @@ use std::cell::RefCell;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use worker::{
-    event, AbortController, ByteStream, Context, Env, Fetch, Headers, MessageBatch, MessageExt,
-    Method, RequestInit, Response, Result, ScheduleContext, ScheduledEvent,
+    durable_object, event, AbortController, ByteStream, Context, DurableObject, Env, Fetch,
+    Headers, MessageBatch, MessageExt, Method, RequestInit, Response, Result, ScheduleContext,
+    ScheduledEvent, State,
 };
 
 /// The Workers runtime behind [`Platform`].
@@ -167,6 +169,37 @@ impl Platform for WorkerPlatform {
             None => call.await.map_err(|e| e.to_string())?,
         };
         http_response(response).await
+    }
+
+    async fn fetch_object(
+        &self,
+        binding: &str,
+        name: &str,
+        req: HttpRequest,
+    ) -> std::result::Result<HttpResponse, String> {
+        let request = worker_request(&req)?;
+        let answer = async {
+            let objects = self.env.durable_object(binding)?;
+            objects
+                .id_from_name(name)?
+                .get_stub()?
+                .fetch_with_request(request)
+                .await
+        };
+        http_response(answer.await.map_err(|e| e.to_string())?).await
+    }
+
+    async fn write_point(&self, dataset: &str, point: &Value) {
+        if self.binding(dataset).is_none() {
+            return;
+        }
+        let written = match to_js(point) {
+            Ok(point) => self.call(dataset, "writeDataPoint", &[point]).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
+            console::warn(&format!("data point not written {dataset} {e}"));
+        }
     }
 
     async fn call_service(
@@ -341,6 +374,9 @@ fn config_from(env: &Env) -> Config {
         servers_api_token: b("SERVERS_API_TOKEN"),
         servers_api_internal_key: b("SERVERS_API_INTERNAL_KEY"),
         servers_api_binding: env.service(crate::keys::SERVERS_API_BINDING).is_ok(),
+        person_usage_binding: env
+            .durable_object(crate::allowance::PERSON_USAGE_BINDING)
+            .is_ok(),
         workos_client_id: b("WORKOS_CLIENT_ID"),
         workos_issuer: b("WORKOS_ISSUER"),
         workos_audience: b("WORKOS_AUDIENCE"),
@@ -515,4 +551,64 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     let platform = WorkerPlatform { env: env.clone() };
     let cfg = config_from(&env);
     crate::gateway::handle_scheduled(&platform, &cfg).await;
+}
+
+/// One per signed-in person: the single place their use is added up
+/// (`allowance.rs`). It has the name and the stored shape of the TypeScript
+/// class, so that at the cutover the objects can move over as they are.
+#[durable_object(alarm)]
+pub struct PersonUsage {
+    state: State,
+}
+
+/// The one key the TypeScript class stores under.
+const USAGE_KEY: &str = "usage";
+
+impl DurableObject for PersonUsage {
+    fn new(state: State, _env: Env) -> Self {
+        PersonUsage { state }
+    }
+
+    async fn fetch(&self, mut req: worker::Request) -> Result<Response> {
+        let body = match req.method() {
+            Method::Post => Some(req.text().await.unwrap_or_default()),
+            _ => None,
+        };
+        let now = js_sys::Date::now() as i64;
+        let res = crate::allowance::count_or_read(self, now, body.as_deref())
+            .await
+            .map_err(worker::Error::RustError)?;
+        Ok(Response::ok(res.body)?.with_status(res.status))
+    }
+
+    /// The month is over and the person has not been back.
+    async fn alarm(&self) -> Result<Response> {
+        self.state.storage().delete_all().await?;
+        Response::empty()
+    }
+}
+
+impl UsageStorage for PersonUsage {
+    async fn get(&self) -> std::result::Result<Option<UsageState>, String> {
+        let stored = self.state.storage().get(USAGE_KEY).await;
+        stored.map_err(|e| e.to_string())
+    }
+    async fn put(&self, state: &UsageState) -> std::result::Result<(), String> {
+        // Through JSON, so that what is stored is a plain object, as
+        // TypeScript writes it, and never a JavaScript `Map`.
+        let value = serde_json::to_value(state).map_err(|e| e.to_string())?;
+        self.state
+            .storage()
+            .put_raw(USAGE_KEY, to_js(&value)?)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn set_alarm(&self, at: i64) -> std::result::Result<(), String> {
+        let from_now = at - js_sys::Date::now() as i64;
+        self.state
+            .storage()
+            .set_alarm(from_now)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
