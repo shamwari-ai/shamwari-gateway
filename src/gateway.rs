@@ -64,6 +64,7 @@ use crate::personal::{
 };
 use crate::plan::plan_of;
 use crate::platform::Platform;
+use crate::plugin_skills::ask_plugin_skills;
 use crate::pricing::{estimate_cost_usd, over_quota, PRICE_TABLE_VERSION};
 use crate::repositories::{
     is_repository, may_choose, not_read, parse_repositories, ChosenRepository, NotRead,
@@ -966,9 +967,17 @@ impl<P: Platform> Chat<'_, P> {
         let requested = a.body.get("model").and_then(Value::as_str);
         let routed = apply_reach(route(&a.messages, requested, cfg), self.reach, cfg);
         let target = &routed.target;
-        let short = self.conversation(&g);
+        // A built-in plugin's skill for a question that fits one, after the
+        // person's own (`plugin_skills.rs`). Only here, after the personal
+        // branch above has returned, so a personal question is never sent to
+        // it. An agent keeps its own prompt.
+        let mut skills = self.skills.to_vec();
+        if self.agentic.is_none() && !self.summarise {
+            skills.extend(ask_plugin_skills(p, &a.messages).await);
+        }
+        let short = self.conversation(&g, &skills);
         let long = (remembers == Some(true))
-            .then(|| self.whole_chat(&g))
+            .then(|| self.whole_chat(&g, &skills))
             .flatten();
         let prompt = Prompt {
             messages: long.as_ref().map_or(&short, |l| &l.messages),
@@ -1103,7 +1112,7 @@ impl<P: Platform> Chat<'_, P> {
 
     /// What the model is sent. Only reached when the request is not personal
     /// scope.
-    fn conversation(&self, g: &GroundResult) -> Vec<Message> {
+    fn conversation(&self, g: &GroundResult, skills: &[AppliedSkill]) -> Vec<Message> {
         let (systems, turns): (Vec<&Message>, Vec<&Message>) =
             self.a.messages.iter().partition(|m| m.role == Role::System);
         let turns = if self.agentic.is_some() {
@@ -1121,7 +1130,7 @@ impl<P: Platform> Chat<'_, P> {
             .cloned()
             .collect();
         if out.is_empty() {
-            let content = with_skills(&g.system_prompt, self.skills);
+            let content = with_skills(&g.system_prompt, skills);
             out.push(Message::new(Role::System, content));
         }
         out.extend(turns);
@@ -1130,7 +1139,7 @@ impl<P: Platform> Chat<'_, P> {
 
     /// The whole chat, for a plan that has it remembered. `None` when there is
     /// nothing to send.
-    fn whole_chat(&self, g: &GroundResult) -> Option<LongChat> {
+    fn whole_chat(&self, g: &GroundResult, skills: &[AppliedSkill]) -> Option<LongChat> {
         let turns = self.a.sent.iter().filter(|m| m.role != Role::System);
         let mut history =
             bound_messages_to(&without_personal_turns(turns), long_window(None)).ok()?;
@@ -1142,7 +1151,7 @@ impl<P: Platform> Chat<'_, P> {
         }
         let affinity = chat_affinity(&self.a.auth.owner_entity_id, &history);
         Some(LongChat {
-            messages: long_prompt(with_skills(BASE, self.skills), history, &g.sources),
+            messages: long_prompt(with_skills(BASE, skills), history, &g.sources),
             affinity,
         })
     }

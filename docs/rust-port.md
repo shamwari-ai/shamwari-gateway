@@ -82,19 +82,23 @@ included.
 | `allowance.rs`, `plan.rs`, `limits.rs`, `memory.rs`             | `allowance.ts`, `plan.ts`, `limits.ts`, `memory.ts`                                 | done |
 | `metrics.rs`, `profile.rs`                                      | `metrics.ts`, `profile.ts`                                                          | done |
 | `live.rs`, `repositories.rs`                                    | `live.ts`, `repositories.ts`                                                        | done |
+| `plugin_skills.rs`, `plugin_lookup.rs`                          | `plugin-skills.ts`, `plugin-lookup.ts`                                              | done |
 | `mcp.rs`, `modules.rs`, `ready.rs`, `saved_chats.rs`            | `mcp.ts`, `modules.ts`, `ready.ts`, `saved-chats.ts`                                | done |
 | `worker_entry.rs`                                               | `export default` (`fetch`, `queue`, `scheduled`)                                    | done |
 
 ## What is left
 
-Read from the TypeScript gateway at `d94c6b1` (2026-12-29), and every change to it
+Read from the TypeScript gateway at `1391d57` (2026-12-29), and every change to it
 since the port began was compared with what is here. It keeps growing, so read it
 again before the cutover.
 
-| What                                   | TypeScript     | State here  |
-| -------------------------------------- | -------------- | ----------- |
-| Public docs search (off in production) | `ai-search.ts` | not started |
-| The exact models a caller may name     | `models.ts`    | draft, #31  |
+| What                                   | TypeScript     | State here                     |
+| -------------------------------------- | -------------- | ------------------------------ |
+| The exact models a caller may name     | `models.ts`    | draft, #31                     |
+| Public docs search (off in production) | `ai-search.ts` | port it before it is turned on |
+
+The public docs search doesn't hold the cutover: it is off, and `own_sites.rs`
+already reads the Shamwari docs it would search.
 
 ## The two rules
 

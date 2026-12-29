@@ -464,6 +464,102 @@ fn a_platform_skill_goes_after_the_constant_prompt() {
     assert!(system.find("SKILLS TURNED ON").unwrap() > system.find("END SOURCES").unwrap());
 }
 
+/// A plugins Worker that finds this skill for every question.
+fn with_plugins(w: &World) {
+    w.p.fake.on_call(|name, _| {
+        (name == "PLUGINS.guidance").then(|| {
+            Ok(json!({ "status": 200, "body": { "skills": [{ "plugin": "mzizi", "name": "mzizi-design", "label": "Mzizi design", "description": "Use for Mzizi design.", "instructions": "Body text is 17px." }] } }))
+        })
+    });
+}
+
+/// What the plugins Worker was asked.
+fn plugin_asks(w: &World) -> Vec<Value> {
+    let calls = w.p.fake.calls.borrow();
+    calls
+        .iter()
+        .filter(|(name, _)| name == "PLUGINS.guidance")
+        .map(|(_, args)| args[0].clone())
+        .collect()
+}
+
+#[test]
+fn a_built_in_plugin_skill_is_added_after_the_persons_own_with_only_the_question_sent() {
+    let w = World::new();
+    with_plugins(&w);
+    let r = w.chat(PLAIN_Q, json!({ "skills": [skill()] }));
+    assert_eq!(r.status, 200);
+    assert_eq!(plugin_asks(&w), [json!({ "question": PLAIN_Q })]);
+    let system = w.system_prompt(0);
+    assert!(system.starts_with("You are Shamwari"));
+    assert!(system.contains("[Mzizi design] Use for Mzizi design."));
+    assert!(system.contains("Body text is 17px."));
+    assert!(system.find("[Mzizi design]").unwrap() > system.find("[short-answers]").unwrap());
+}
+
+#[test]
+fn a_personal_question_is_never_sent_to_the_plugins_worker() {
+    // Rule 1, by the question's own words, by the flag and when Core says so.
+    for (q, extra, core_says) in [
+        (PERSONAL_Q, json!({}), false),
+        (PLAIN_Q, json!({ "own_information": true }), false),
+        (PLAIN_Q, json!({}), true),
+    ] {
+        let w = World::new();
+        with_plugins(&w);
+        core_says_needs_own_information(&w, core_says);
+        w.chat(q, extra);
+        assert!(plugin_asks(&w).is_empty(), "{q} {core_says}");
+        assert!(w.completions().is_empty(), "{q} {core_says}");
+    }
+}
+
+#[test]
+fn a_plugins_worker_that_fails_changes_nothing() {
+    let a = World::new();
+    a.chat(PLAIN_Q, json!({}));
+    let b = World::new();
+    b.p.fake
+        .on_call(|name, _| (name == "PLUGINS.guidance").then(|| Err("down".into())));
+    assert_eq!(b.chat(PLAIN_Q, json!({})).status, 200);
+    assert_eq!(plugin_asks(&b).len(), 1);
+    assert_eq!(a.system_prompt(0), b.system_prompt(0));
+}
+
+#[test]
+fn what_a_plugins_server_knows_joins_the_sources_and_a_personal_question_is_never_sent_for_it() {
+    let looks_up = |w: &World| {
+        w.p.fake.on_call(|name, _| {
+            (name == "PLUGINS.lookup").then(|| {
+                Ok(json!({ "status": 200, "body": { "items": [{ "title": "Touch targets: Mzizi documentation", "content": "A 45px hit region on touch.", "authority": "Mzizi", "url": "https://docs.mzizi.dev/patterns/mobile-first" }] } }))
+            })
+        });
+    };
+    let lookups = |w: &World| -> Vec<Value> {
+        let calls = w.p.fake.calls.borrow();
+        let ours = calls.iter().filter(|(name, _)| name == "PLUGINS.lookup");
+        ours.map(|(_, args)| args[0].clone()).collect()
+    };
+    let w = World::new();
+    looks_up(&w);
+    assert_eq!(w.chat(PLAIN_Q, json!({})).status, 200);
+    assert_eq!(lookups(&w), [json!({ "question": PLAIN_Q })]);
+    let system = w.system_prompt(0);
+    // Before Ground's own passages: it was asked for by name.
+    assert!(system.contains(
+        "--- SOURCES ---\n[1] Touch targets: Mzizi documentation \u{2014} Mzizi\nLink: https://docs.mzizi.dev/patterns/mobile-first\nA 45px hit region on touch."
+    ));
+    for (q, extra) in [
+        (PERSONAL_Q, json!({})),
+        (PLAIN_Q, json!({ "own_information": true })),
+    ] {
+        let w = World::new();
+        looks_up(&w);
+        w.chat(q, extra);
+        assert!(lookups(&w).is_empty(), "{q}");
+    }
+}
+
 #[test]
 fn without_skills_the_prompt_is_exactly_what_it_was() {
     let a = World::new();

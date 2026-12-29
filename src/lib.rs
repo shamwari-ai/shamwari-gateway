@@ -45,6 +45,8 @@ pub mod own_sites;
 pub mod personal;
 pub mod plan;
 pub mod platform;
+pub mod plugin_lookup;
+pub mod plugin_skills;
 pub mod pricing;
 pub mod probe;
 pub mod profile;
