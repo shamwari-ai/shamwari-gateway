@@ -148,6 +148,26 @@ pub fn conversation_needs_own_information(messages: &[Message]) -> bool {
         .any(|m| needs_own_information(&m.content))
 }
 
+/// Rule 1, for the earlier part of a chat.
+///
+/// The gate looks at the latest two questions, and a model is only asked when
+/// those are clear. An earlier one may still have held the person's own
+/// information (it was answered from cited sources, with no model). It must
+/// not reach a model later as history, so it is left out, with its answer.
+pub fn without_personal_turns<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Vec<Message> {
+    let mut dropping = false;
+    messages
+        .into_iter()
+        .filter(|m| {
+            if m.role == Role::User {
+                dropping = needs_own_information(&m.content);
+            }
+            m.role == Role::System || !dropping
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -213,10 +233,26 @@ pub(crate) mod tests {
     }
 
     fn user(content: &str) -> Message {
-        Message {
-            role: Role::User,
-            content: content.into(),
-        }
+        Message::new(Role::User, content)
+    }
+
+    #[test]
+    fn an_earlier_personal_question_is_left_out_with_its_answer() {
+        let answer = |t: &str| Message::new(Role::Assistant, t);
+        let system = Message::new(Role::System, "s");
+        let (vat, latest) = (user("What is the VAT rate?"), user("And for exports?"));
+        let m = [
+            user("How much PAYE do I owe on my salary?"),
+            system.clone(),
+            answer("From the cited source"),
+            vat.clone(),
+            answer("15%"),
+            latest.clone(),
+        ];
+        assert_eq!(
+            without_personal_turns(&m),
+            [system, vat, answer("15%"), latest]
+        );
     }
 
     // scope-decision.test.ts: "the rules agree with Core (shared cases)".
@@ -255,10 +291,7 @@ pub(crate) mod tests {
 
     #[test]
     fn looks_at_the_latest_two_user_turns() {
-        let assistant = Message {
-            role: Role::Assistant,
-            content: "my my my".into(),
-        };
+        let assistant = Message::new(Role::Assistant, "my my my");
         let follow_up = [
             user("I earn $400 a month"),
             assistant.clone(),

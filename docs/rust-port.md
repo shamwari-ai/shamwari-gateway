@@ -85,19 +85,18 @@ included.
 Read from the TypeScript gateway at `08ad34b` (2026-12-29). It keeps growing, so
 read it again before the cutover.
 
-| What                                                                 | TypeScript                                     | State here                                                                   |
-| -------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
-| Tools in a chat (`tools`, `tool_choice`)                             | `agentic.ts`                                   | not started                                                                  |
-| What a person has used, and their plan's limits (`GET /v1/usage`)    | `allowance.ts`, `plan.ts`, `usage-limits.json` | not started; it needs the `PersonUsage` Durable Object and its stored totals |
-| How much of a long chat is sent, and its summary (`summarise: true`) | `limits.ts`, `memory.ts`                       | not started                                                                  |
-| GitHub repositories (`/v1/projects/repositories`, `…/github/*`)      | `repositories.ts`                              | not started; its CORS paths are here                                         |
-| Weather, events and places in an answer                              | `live.ts`                                      | not started                                                                  |
-| Request metrics and plan-limit counts                                | `metrics.ts`                                   | not started                                                                  |
-| Public docs search (off in production)                               | `ai-search.ts`                                 | not started                                                                  |
-| The sink over the `SERVERS_API` binding, with no key                 | `servers-api.ts`, `sink.ts`                    | still writes to Core                                                         |
-| The exact models a caller may name                                   | `models.ts`                                    | draft, #31                                                                   |
-| The commit in `/health`                                              | `index.ts`                                     | not started                                                                  |
-| Changes since November to modules marked done above                  | all of them                                    | not compared line by line                                                    |
+| What                                                                                      | TypeScript                                     | State here                                                                   |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
+| What a person has used, and their plan's limits (`GET /v1/usage`)                         | `allowance.ts`, `plan.ts`, `usage-limits.json` | not started; it needs the `PersonUsage` Durable Object and its stored totals |
+| The whole of a long chat for a plan that includes it, and its summary (`summarise: true`) | `memory.ts`                                    | not started; everyone gets the short window (`limits.rs`)                    |
+| GitHub repositories (`/v1/projects/repositories`, `…/github/*`)                           | `repositories.ts`                              | not started; its CORS paths are here                                         |
+| Weather, events and places in an answer                                                   | `live.ts`                                      | not started                                                                  |
+| Request metrics and plan-limit counts                                                     | `metrics.ts`                                   | not started                                                                  |
+| Public docs search (off in production)                                                    | `ai-search.ts`                                 | not started                                                                  |
+| The sink over the `SERVERS_API` binding, with no key                                      | `servers-api.ts`, `sink.ts`                    | still writes to Core                                                         |
+| The exact models a caller may name                                                        | `models.ts`                                    | draft, #31                                                                   |
+| The commit in `/health`                                                                   | `index.ts`                                     | not started                                                                  |
+| Changes since November to modules marked done above                                       | all of them                                    | not compared line by line                                                    |
 
 ## The two rules
 

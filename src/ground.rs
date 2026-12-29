@@ -13,6 +13,7 @@ use crate::ground_store::{
     GroundQuery,
 };
 use crate::lang::js;
+use crate::limits::cap_embedding_text;
 use crate::own_sites::{rank_own_sites, search_own_sites};
 use crate::platform::Platform;
 use crate::scope::{provider_scope, Destination, ScopeRefusal, ScopeResolution};
@@ -124,7 +125,10 @@ async fn embed<P: Platform>(
         return Ok(Err("no embedding model".into()));
     };
     Ok(
-        match p.ai_run(model, &json!({ "text": [text] }), None).await {
+        match p
+            .ai_run(model, &json!({ "text": [cap_embedding_text(text)] }), None)
+            .await
+        {
             Ok(out) => out
                 .get("data")
                 .and_then(|d| d.get(0))
@@ -364,10 +368,7 @@ mod tests {
     const PLAIN_Q: &str = "What does section 48 of the Constitution say?";
 
     fn messages(q: &str) -> Vec<Message> {
-        vec![Message {
-            role: Role::User,
-            content: q.into(),
-        }]
+        vec![Message::new(Role::User, q)]
     }
 
     fn chunk(scope: &str) -> Value {
@@ -757,10 +758,7 @@ mod tests {
     #[test]
     fn no_user_turn_is_ungrounded_and_asks_nobody() {
         let (p, core) = (platform(), Core::empty());
-        let only_system = [Message {
-            role: Role::System,
-            content: "x".into(),
-        }];
+        let only_system = [Message::new(Role::System, "x")];
         let d = resolution(Scope::Platform, Destination::Cloud);
         let r = block_on(ground(
             &p,
@@ -782,18 +780,9 @@ mod tests {
     fn grounds_the_latest_user_turn() {
         let (p, core) = (platform(), Core::empty());
         let msgs = [
-            Message {
-                role: Role::User,
-                content: "first".into(),
-            },
-            Message {
-                role: Role::User,
-                content: "second".into(),
-            },
-            Message {
-                role: Role::Assistant,
-                content: "third".into(),
-            },
+            Message::new(Role::User, "first"),
+            Message::new(Role::User, "second"),
+            Message::new(Role::Assistant, "third"),
         ];
         let d = resolution(Scope::Platform, Destination::Cloud);
         block_on(ground(

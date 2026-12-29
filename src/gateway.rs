@@ -30,8 +30,12 @@
 //! request, handed to [`ground`] for the Nyuchi API, and never logged, cached
 //! or stored.
 
+use crate::agentic::{
+    agentic_allowed, normalize_messages, parse_tools, wants_tools, CHANNEL_HEADER,
+};
 use crate::ai_gateway::{
-    infer, infer_stream, InferError, InferenceResult, InferenceStream, RequestMetadata,
+    infer, infer_stream, InferError, InferenceResult, InferenceStream, Piece, Prompt,
+    RequestMetadata,
 };
 use crate::auth::{auth_failure, authenticate, js_truthy, person_session_token, AuthResult};
 use crate::channels::{handle_channel, sms::SMS, ussd::USSD, ChannelAdapter, ChannelText};
@@ -46,11 +50,12 @@ use crate::http::{Req, Resp};
 use crate::idempotency::{self as idem, Begin, StoredResponse};
 use crate::keys::{permitted_scopes, usage_meter};
 use crate::lang::detect_language;
+use crate::limits::{bound_messages, MAX_MESSAGE_CHARS};
 use crate::model_router::{
     apply_reach, is_reach, policy, route, Reach, Reached, DEFAULT_MAX_OUTPUT_TOKENS, REACHES,
 };
 use crate::personal::{
-    needs_own_information, OWN_INFORMATION_CODE, OWN_INFORMATION_NOTICE,
+    needs_own_information, without_personal_turns, OWN_INFORMATION_CODE, OWN_INFORMATION_NOTICE,
     OWN_INFORMATION_NOTICE_MIN, OWN_INFORMATION_NOTICE_SHORT,
 };
 use crate::platform::Platform;
@@ -58,7 +63,7 @@ use crate::pricing::{estimate_cost_usd, over_quota, PRICE_TABLE_VERSION};
 use crate::responses::{handle_responses, AuthGate, ResponsesOut};
 use crate::scope::{resolve_scope, Capability, Destination, ScopeInput, ScopeResolution};
 use crate::sink::{
-    conversation_doc, enqueue, extractive_usage_doc, is_pwa, iso_timestamp, random_uuid,
+    conversation_doc, enqueue, extractive_usage_doc, iso_timestamp, keeps_no_content, random_uuid,
     retrieval_usage_doc, split_for_delivery, usage_event_doc, ConversationInput, UsageInput,
 };
 use crate::skills::{
@@ -74,9 +79,6 @@ pub type Handled = Result<Resp, String>;
 
 /// Where the 429 sends a caller who has spent the month's tokens.
 pub const UPGRADE_URL: &str = "https://platform.shamwari.ai/billing";
-
-/// `X-Shamwari-Channel`: marks traffic that is never kept as training material.
-const CHANNEL_HEADER: &str = "x-shamwari-channel";
 
 /// What `compose` in `channels/` needs from the extractive rung and the
 /// personal rules.
@@ -182,8 +184,8 @@ pub struct Admitted {
     pub auth: AuthContext,
     /// The request body as sent.
     pub body: Map<String, Value>,
-    /// `body.messages`, exactly as sent: stored and fingerprinted as it came.
-    pub raw_messages: Value,
+    /// `body.messages` as it is read, cut to the window everyone has
+    /// (`limits.rs`).
     pub messages: Vec<Message>,
     pub decision: ScopeResolution,
     /// Valid skills from the body; `None` when `skills` was sent but
@@ -229,26 +231,23 @@ pub async fn admit<P: Platform>(
         _ => Map::new(),
     };
 
-    let raw_messages = body.get("messages").cloned().unwrap_or(Value::Null);
-    let empty = match &raw_messages {
-        Value::Null => true,
-        Value::Array(a) => a.is_empty(),
-        Value::String(s) => s.is_empty(),
-        _ => false,
-    };
-    if empty {
+    let raw = body.get("messages").and_then(Value::as_array);
+    let Some(raw) = raw.filter(|m| !m.is_empty()) else {
         return Ok(Err(Resp::json(
             &json!({ "error": "messages_required" }),
             400,
         )));
-    }
-    // TypeScript trusts the shape and fails somewhere later (a 500, or a role
-    // it does not know passed on to a provider). Here a list that is not
-    // `{role: system|user|assistant, content: string}` is refused up front.
-    let Ok(messages) = serde_json::from_value::<Vec<Message>>(raw_messages.clone()) else {
+    };
+    let Some(messages) = normalize_messages(raw) else {
         return Ok(Err(Resp::json(
-            &json!({ "error": "invalid_messages", "hint": "messages is a list of {role, content} with role system, user or assistant and content a string" }),
+            &json!({ "error": "invalid_messages" }),
             400,
+        )));
+    };
+    let Ok(messages) = bound_messages(&messages) else {
+        return Ok(Err(Resp::json(
+            &json!({ "error": "message_too_large", "max": MAX_MESSAGE_CHARS }),
+            413,
         )));
     };
 
@@ -290,7 +289,6 @@ pub async fn admit<P: Platform>(
     Ok(Ok(Admitted {
         auth,
         body,
-        raw_messages,
         messages,
         decision,
         skills,
@@ -502,10 +500,19 @@ fn ground_unavailable(body: Value) -> Resp {
 /// The request fields that identify it for idempotency. A field the caller
 /// did not send is left out (the TypeScript `canonical` drops `undefined`);
 /// one sent as null is kept.
-fn fingerprint_of(body: &Map<String, Value>, stream: bool) -> String {
+fn fingerprint_of(a: &Admitted, stream: bool, agentic: bool) -> String {
     let mut o = Map::new();
-    for k in ["messages", "model", "scope", "mode", "reach", "format"] {
-        if let Some(v) = body.get(k) {
+    o.insert("messages".to_owned(), json!(a.messages));
+    let tools: &[&str] = if agentic {
+        &["tools", "tool_choice"]
+    } else {
+        &[]
+    };
+    for &k in ["model", "scope", "mode", "reach", "format"]
+        .iter()
+        .chain(tools)
+    {
+        if let Some(v) = a.body.get(k) {
             o.insert(k.to_owned(), v.clone());
         }
     }
@@ -619,6 +626,25 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         }
     };
 
+    // The public chat stays grounded: tools and a caller's system prompt are
+    // for build-mode work only (`agentic.rs`). The scope gate has already run.
+    let agentic = agentic_allowed(req, &a.auth, a.decision.scope);
+    let (tools, tool_choice) = (a.body.get("tools"), a.body.get("tool_choice"));
+    if !agentic && wants_tools(tools, tool_choice, &a.messages) {
+        return Ok(Resp::json(
+            &json!({
+                "error": "agentic_scope_required",
+                "hint": "tools and tool_choice need X-Shamwari-Channel: factory or an API key with factory:run or agents:build",
+            }),
+            403,
+        ));
+    }
+    let agentic = match agentic.then(|| parse_tools(tools, tool_choice)) {
+        None => None,
+        Some(Ok(tools)) => Some(Agentic { tools, tool_choice }),
+        Some(Err(code)) => return Ok(Resp::json(&json!({ "error": code }), 400)),
+    };
+
     let raw_key = req.header("idempotency-key").map(str::to_owned);
     if let Some(k) = &raw_key {
         if !idem::is_valid_key(k) {
@@ -635,6 +661,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         req,
         a: &a,
         skills,
+        agentic,
         extractive_mode,
         reach,
         format,
@@ -651,7 +678,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
     // The key is scoped to the entity and to the whole request: the same key
     // with a different request is a mistake, not a retry.
     let k = idem::storage_key(&a.auth.owner_entity_id, &raw_key);
-    let fp = fingerprint_of(&a.body, stream);
+    let fp = fingerprint_of(&a, stream, chat.agentic.is_some());
     match idem::begin(p, &k, &fp).await {
         Begin::Conflict => {
             return Ok(Resp::json(
@@ -713,6 +740,13 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
     Ok(res)
 }
 
+/// What a caller who may do build-mode work asked for.
+#[derive(Clone, Copy)]
+struct Agentic<'a> {
+    tools: &'a [Value],
+    tool_choice: Option<&'a Value>,
+}
+
 /// One admitted chat request, between validation and the answer.
 struct Chat<'a, P> {
     p: &'a P,
@@ -720,6 +754,8 @@ struct Chat<'a, P> {
     req: &'a Req,
     a: &'a Admitted,
     skills: &'a [AppliedSkill],
+    /// `None` on the public chat.
+    agentic: Option<Agentic<'a>>,
     extractive_mode: bool,
     reach: Option<Reach>,
     format: Option<Format>,
@@ -810,19 +846,12 @@ impl<P: Platform> Chat<'_, P> {
         let requested = a.body.get("model").and_then(Value::as_str);
         let routed = apply_reach(route(&a.messages, requested, cfg), self.reach, cfg);
         let target = &routed.target;
-        let mut to_model = vec![Message {
-            role: Role::System,
-            // Skills sit beside the constant prompt, never in place of it.
-            // Only reached when the request is not personal scope (the branch
-            // above returned the cited passage).
-            content: with_skills(&g.system_prompt, self.skills),
-        }];
-        to_model.extend(
-            a.messages
-                .iter()
-                .filter(|m| m.role != Role::System)
-                .cloned(),
-        );
+        let to_model = self.conversation(&g);
+        let prompt = Prompt {
+            messages: &to_model,
+            tools: self.agentic.map_or(&[], |t| t.tools),
+            tool_choice: self.agentic.and_then(|t| t.tool_choice),
+        };
         let max_tokens = self.reach.map_or(DEFAULT_MAX_OUTPUT_TOKENS, |r| {
             policy().reach(r).max_output_tokens
         });
@@ -835,10 +864,10 @@ impl<P: Platform> Chat<'_, P> {
         };
 
         let answered = match self.out {
-            None => infer(p, cfg, target, &to_model, &meta, max_tokens)
+            None => infer(p, cfg, target, prompt, &meta, max_tokens)
                 .await
                 .map(Answer::Whole),
-            Some(out) => infer_stream(p, cfg, target, &to_model, &meta, max_tokens)
+            Some(out) => infer_stream(p, cfg, target, prompt, &meta, max_tokens)
                 .await
                 .map(|live| Answer::Live(Box::new(live), out)),
         };
@@ -898,6 +927,33 @@ impl<P: Platform> Chat<'_, P> {
         }
     }
 
+    /// What the model is sent. Only reached when the request is not personal
+    /// scope.
+    fn conversation(&self, g: &GroundResult) -> Vec<Message> {
+        let (systems, turns): (Vec<&Message>, Vec<&Message>) =
+            self.a.messages.iter().partition(|m| m.role == Role::System);
+        let turns = if self.agentic.is_some() {
+            // An agent's thread is its own work, and its tool results answer
+            // calls made earlier in it.
+            turns.into_iter().cloned().collect()
+        } else {
+            without_personal_turns(turns)
+        };
+        // An agent keeps the system prompt it was given. Everyone else gets
+        // Ground's, with the skills beside it and never in place of it.
+        let mut out: Vec<Message> = systems
+            .into_iter()
+            .filter(|m| self.agentic.is_some() && !m.content.trim().is_empty())
+            .cloned()
+            .collect();
+        if out.is_empty() {
+            let content = with_skills(&g.system_prompt, self.skills);
+            out.push(Message::new(Role::System, content));
+        }
+        out.extend(turns);
+        out
+    }
+
     /// Write the answer as the model writes it, then what follows an answer.
     async fn write(
         &self,
@@ -924,7 +980,8 @@ impl<P: Platform> Chat<'_, P> {
         let mut listening = out.send(&head.open());
         while listening {
             match live.next().await {
-                Ok(Some(text)) => listening = out.send(&head.text(&text)),
+                Ok(Some(Piece::Text(t))) => listening = out.send(&head.text(&t)),
+                Ok(Some(Piece::Tools(c))) => listening = out.send(&head.tool_calls(&c)),
                 Ok(None) => break,
                 Err(e) => {
                     console::error(&format!("chat stream failed {} {e}", generated.request_id));
@@ -954,15 +1011,15 @@ impl<P: Platform> Chat<'_, P> {
 
     /// What follows an answer: the conversation row and the usage event.
     ///
-    /// The web chat (X-Shamwari-Channel: pwa) keeps no content on the server
-    /// (owner decision, 2026-10-31): no conversation document. What remains is
+    /// The web chat and the factory (X-Shamwari-Channel: pwa, factory) keep no
+    /// content on the server: no conversation document. What remains is
     /// the usage event, which never carries any text. Usage goes to the meter,
     /// which may be the Servers API; everything else stays on the sink queue
     /// (never an empty batch).
     async fn record(&self, records: Vec<SinkMessage>) {
         let (p, cfg) = (self.p, self.cfg);
         let (queued, metered) =
-            split_for_delivery(records, is_pwa(self.req.header(CHANNEL_HEADER)));
+            split_for_delivery(records, keeps_no_content(self.req.header(CHANNEL_HEADER)));
         enqueue(p, cfg, &queued, "sink").await;
         let meter = usage_meter(cfg);
         for m in &metered {
@@ -1013,7 +1070,7 @@ impl<P: Platform> Generated<'_, P> {
                 surface: cfg.surface.as_deref(),
                 scope: a.decision.scope,
                 language,
-                messages: &a.raw_messages,
+                messages: &a.messages,
                 result,
                 chunks: &g.chunks,
                 tier: target.tier,
@@ -1073,13 +1130,17 @@ impl<P: Platform> Generated<'_, P> {
                 "citations": citations_of(&g.chunks),
             }),
         );
+        let mut message = json!({ "role": "assistant", "content": result.text });
+        if !result.tool_calls.is_empty() {
+            message["tool_calls"] = json!(result.tool_calls);
+        }
         (
             json!({
                 "id": request_id,
                 "model": format!("shamwari-{tier}"),
                 "choices": [{
                     "index": 0,
-                    "message": { "role": "assistant", "content": result.text },
+                    "message": message,
                     "finish_reason": result.finish_reason,
                 }],
                 "usage": {

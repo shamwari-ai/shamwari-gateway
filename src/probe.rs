@@ -29,10 +29,7 @@ use serde_json::{json, Map, Value};
 pub const PROBE_PROMPT: &str = "Reply with the single word: ok";
 
 fn probe_messages() -> Vec<Message> {
-    vec![Message {
-        role: Role::User,
-        content: PROBE_PROMPT.into(),
-    }]
+    vec![Message::new(Role::User, PROBE_PROMPT)]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

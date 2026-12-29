@@ -670,6 +670,7 @@ pub async fn verify_workos_token<P: Platform>(p: &P, cfg: &Config, token: &str) 
         tier: "community".to_owned(),
         monthly_token_cap: wc.monthly_token_cap,
         scopes: Some(FIXED_GRANT.to_vec()),
+        capabilities: None,
         training_consent: None,
     })
 }
@@ -874,6 +875,7 @@ mod tests {
                 tier: "community".into(),
                 monthly_token_cap: 50000,
                 scopes: Some(vec![Scope::Community, Scope::Platform]),
+                capabilities: None,
                 training_consent: None,
             })
         );

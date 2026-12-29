@@ -298,10 +298,7 @@ mod tests {
     const PLAIN_Q: &str = "What does section 48 of the Constitution say?";
 
     fn user(q: &str) -> Vec<Message> {
-        vec![Message {
-            role: Role::User,
-            content: q.into(),
-        }]
+        vec![Message::new(Role::User, q)]
     }
 
     fn decision(scope: Scope) -> ScopeDecision {
@@ -560,18 +557,9 @@ mod tests {
         );
         // A follow-up straight after a personal turn is still flagged.
         let follow_up = [
-            Message {
-                role: Role::User,
-                content: "I earn $400 a month".into(),
-            },
-            Message {
-                role: Role::Assistant,
-                content: "Ok.".into(),
-            },
-            Message {
-                role: Role::User,
-                content: "and how much tax is that?".into(),
-            },
+            Message::new(Role::User, "I earn $400 a month"),
+            Message::new(Role::Assistant, "Ok."),
+            Message::new(Role::User, "and how much tax is that?"),
         ];
         assert!(
             resolve_scope(input(&follow_up, None, &[Scope::Platform], &c))

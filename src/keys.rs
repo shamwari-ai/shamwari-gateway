@@ -16,6 +16,7 @@
 //!   exception is the scope *label*, which [`usage_event_payload`] enforces as
 //!   exactly one of the three names and drops otherwise.
 
+use crate::agentic::AGENTIC_CAPABILITIES;
 use crate::auth::{console, Level};
 use crate::config::Config;
 use crate::platform::{HttpRequest, HttpResponse, Platform};
@@ -37,21 +38,37 @@ pub fn permitted_scopes(auth: &AuthContext) -> &[Scope] {
     auth.scopes.as_deref().unwrap_or(&DEFAULT_SCOPES)
 }
 
+/// A list of names from a verify response: `Ok(None)` when absent or null,
+/// `Err` when it is anything but an array of strings.
+fn names_of(v: Option<&Value>) -> Result<Option<Vec<&str>>, ()> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    v.as_array()
+        .and_then(|list| list.iter().map(Value::as_str).collect::<Option<_>>())
+        .map(Some)
+        .ok_or(())
+}
+
+/// `capabilities` from a verify response, read like the scopes: a name that is
+/// not known here is dropped, a malformed value is `Err`.
+fn parse_key_capabilities(v: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
+    Ok(names_of(v)?.map(|names| {
+        names
+            .into_iter()
+            .filter(|n| AGENTIC_CAPABILITIES.contains(n))
+            .map(str::to_owned)
+            .collect()
+    }))
+}
+
 /// `scopes` from a verify response. `Ok(None)`: absent or null, the default.
 /// `Err`: present but not an array of strings, a malformed response. Names
 /// outside the three are dropped, so a response can narrow but never invent.
 fn parse_key_scopes(v: Option<&Value>) -> Result<Option<Vec<Scope>>, ()> {
-    let Some(v) = v.filter(|v| !v.is_null()) else {
+    let Some(names) = names_of(v)? else {
         return Ok(None);
     };
-    let Some(list) = v.as_array() else {
-        return Err(());
-    };
-    let names: Vec<&str> = list
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<_>>()
-        .ok_or(())?;
     Ok(Some(
         ALL_SCOPES
             .into_iter()
@@ -359,6 +376,7 @@ async fn core_verify<P: Platform>(
                     tier,
                     monthly_token_cap: cap as u64,
                     scopes: None,
+                    capabilities: None,
                     training_consent: None,
                 }),
                 _ => VerifyOutcome::Unavailable,
@@ -426,7 +444,10 @@ async fn servers_verify<P: Platform>(
     if r.get("key_type").and_then(Value::as_str) != Some(SHAMWARI_KEY_TYPE) {
         return VerifyOutcome::Invalid;
     }
-    let Ok(scopes) = parse_key_scopes(r.get("scopes")) else {
+    let (Ok(scopes), Ok(capabilities)) = (
+        parse_key_scopes(r.get("scopes")),
+        parse_key_capabilities(r.get("capabilities")),
+    ) else {
         return VerifyOutcome::Unavailable;
     };
     VerifyOutcome::Ok(AuthContext {
@@ -440,6 +461,7 @@ async fn servers_verify<P: Platform>(
         tier: str_field(&r, "tier"),
         monthly_token_cap: positive_integer(r.get("monthly_token_cap")).unwrap_or_default(),
         scopes,
+        capabilities: capabilities.filter(|c| !c.is_empty()),
         training_consent: None,
     })
 }
@@ -1243,6 +1265,7 @@ mod tests {
             tier: "community".into(),
             monthly_token_cap: 1,
             scopes: None,
+            capabilities: None,
             training_consent: None,
         };
         assert_eq!(permitted_scopes(&ctx), [Scope::Community, Scope::Platform]);
@@ -1297,6 +1320,32 @@ mod tests {
         };
         assert_eq!(ctx.scopes, Some(vec![]));
         assert!(permitted_scopes(&ctx).is_empty());
+    }
+
+    #[test]
+    fn capabilities_are_kept_by_known_name_and_a_malformed_value_is_unavailable() {
+        for (sent, kept) in [
+            (
+                json!(["agents:build", "admin"]),
+                Some(vec!["agents:build".to_owned()]),
+            ),
+            (json!(["admin"]), None),
+            (json!([]), None),
+            (Value::Null, None),
+        ] {
+            let p = Rec::new();
+            p.on(VERIFY, 200, &good_with("capabilities", sent.clone()));
+            let AuthResult::Ok(ctx) = auth(&p, &servers()) else {
+                panic!("expected ok: {sent}")
+            };
+            assert_eq!(ctx.capabilities, kept, "{sent}");
+        }
+        for sent in [json!("factory:run"), json!([1])] {
+            let p = Rec::new();
+            p.on(VERIFY, 200, &good_with("capabilities", sent.clone()));
+            assert_eq!(auth(&p, &servers()), AuthResult::Unavailable, "{sent}");
+            assert!(cached_values(&p).is_empty());
+        }
     }
 
     // ---- least privilege

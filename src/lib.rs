@@ -14,6 +14,7 @@
 //! 2. Only open-weight output with explicit consent may train Shamwari Mind
 //!    ([`provenance`]).
 
+pub mod agentic;
 pub mod ai_gateway;
 pub mod auth;
 pub mod channels;
@@ -30,6 +31,7 @@ pub mod http;
 pub mod idempotency;
 pub mod keys;
 pub mod lang;
+pub mod limits;
 pub mod mcp;
 pub mod model_router;
 pub mod models;

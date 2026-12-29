@@ -470,3 +470,51 @@ fn rule1_a_personal_question_on_responses_streams_the_passage_with_no_provider()
     assert_eq!(ev.last().unwrap()["type"], "response.completed");
     assert_eq!(w.provider_calls(), 0);
 }
+
+fn calls(delta: Value) -> Piece {
+    Ok(format!(
+        "data: {}\n\n",
+        json!({ "choices": [{ "delta": { "tool_calls": [delta] }, "finish_reason": null }] })
+    )
+    .into_bytes())
+}
+
+#[test]
+fn a_tool_call_is_streamed_as_it_came_and_replayed_whole() {
+    let opening = json!({ "index": 0, "id": "call_1", "type": "function", "function": { "name": "write_file", "arguments": "" } });
+    let rest = json!({ "index": 0, "function": { "arguments": "{\"path\":\"README.md\"}" } });
+    // Some models end a request to call tools with a plain "stop".
+    for reason in ["tool_calls", "stop"] {
+        let (a, b) = (opening.clone(), rest.clone());
+        let w = streaming(move || {
+            let mut p = vec![calls(a.clone()), calls(b.clone())];
+            p.extend(end(reason));
+            body(p)
+        });
+        let ask = json!({ "stream": true, "tools": [{ "function": { "name": "write_file" } }] });
+        let headers = [
+            ("X-Shamwari-Channel", "factory"),
+            ("Idempotency-Key", "tool-key-1"),
+        ];
+        let r = w.chat_with(PLAIN_Q, ask.clone(), &headers);
+        assert!(is_stream(&r), "{r:?}");
+        let ev = events(&r);
+        let sent: Vec<&Value> = ev
+            .iter()
+            .filter_map(|e| e.pointer("/choices/0/delta/tool_calls"))
+            .collect();
+        assert_eq!(sent, [&json!([opening]), &json!([rest])]);
+        assert_eq!(text(&ev), "");
+        assert_eq!(
+            ev.last().unwrap()["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
+
+        let again = events(&w.chat_with(PLAIN_Q, ask, &headers));
+        assert_eq!(
+            again[1]["choices"][0]["delta"],
+            json!({ "tool_calls": [opening, rest] })
+        );
+        assert_eq!(w.completions().len(), 1);
+    }
+}

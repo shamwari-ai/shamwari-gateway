@@ -234,6 +234,7 @@ mod tests {
             tier: "community".into(),
             monthly_token_cap: cap,
             scopes: None,
+            capabilities: None,
             training_consent: None,
         }
     }

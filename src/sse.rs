@@ -135,6 +135,8 @@ pub fn sse_data_lines(event: &str) -> String {
 pub struct UpstreamDelta {
     pub text: String,
     pub finish_reason: Option<String>,
+    /// Pieces of the tools the model asks to call, passed on as they came.
+    pub tool_calls: Vec<Value>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
 }
@@ -149,8 +151,7 @@ pub enum Upstream {
 ///
 /// Handles OpenAI chat chunks (`choices[0].delta.content`), Workers AI's
 /// `{ response }` tokens, and the `[DONE]` sentinel. Reasoning tokens are
-/// ignored: the path that does not stream reads `message.content` only. So are
-/// tool calls, until tools in a chat are here.
+/// ignored: the path that does not stream reads `message.content` only.
 pub fn parse_upstream_delta(data: &str) -> Option<Upstream> {
     if data.is_empty() {
         return None;
@@ -169,18 +170,24 @@ pub fn parse_upstream_delta(data: &str) -> Option<Upstream> {
     let choice = j.get("choices").and_then(|c| c.get(0));
     // Workers AI ends a direct stream with an empty `{ response }` that holds
     // the totals; the chunks before it count piece by piece.
-    let (text, finish_reason) = match text_of(j.get("response")) {
-        Some(t) => (t, text_of(j.get("finish_reason"))),
+    let (text, finish_reason, tool_calls) = match text_of(j.get("response")) {
+        Some(t) => (t, text_of(j.get("finish_reason")), Vec::new()),
         None => (
             text_of(choice.and_then(|c| c.pointer("/delta/content")))
                 .or_else(|| text_of(choice.and_then(|c| c.pointer("/message/content"))))
                 .unwrap_or_default(),
             text_of(choice.and_then(|c| c.get("finish_reason"))),
+            ["/delta/tool_calls", "/message/tool_calls"]
+                .into_iter()
+                .find_map(|at| choice?.pointer(at)?.as_array())
+                .cloned()
+                .unwrap_or_default(),
         ),
     };
     Some(Upstream::Delta(UpstreamDelta {
         text,
         finish_reason,
+        tool_calls,
         input_tokens: tokens("prompt_tokens"),
         output_tokens: tokens("completion_tokens"),
     }))
@@ -284,6 +291,11 @@ impl ChunkHead {
         self.chunk(json!({ "content": text }), None, Map::new())
     }
 
+    /// Tools the model asks to call, or a piece of that.
+    pub fn tool_calls(&self, calls: &[Value]) -> String {
+        self.chunk(json!({ "tool_calls": calls }), None, Map::new())
+    }
+
     /// The last chunk, with the usage and `shamwari` of the finished answer.
     pub fn finish(&self, answer: &Value) -> String {
         let usage = |k: &str| {
@@ -329,6 +341,13 @@ pub fn completion_json_to_sse(answer: &Value, created: u64) -> String {
     let mut out = head.open();
     if !text.is_empty() {
         out.push_str(&head.text(text));
+    }
+    if let Some(calls) = answer
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .filter(|c| !c.is_empty())
+    {
+        out.push_str(&head.tool_calls(calls));
     }
     out.push_str(&head.finish(answer));
     out.push_str(SSE_DONE);

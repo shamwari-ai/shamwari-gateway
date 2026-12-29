@@ -360,10 +360,7 @@ mod tests {
     }
 
     fn equal() -> Vec<Message> {
-        vec![Message {
-            role: Role::User,
-            content: "Is everyone equal?".into(),
-        }]
+        vec![Message::new(Role::User, "Is everyone equal?")]
     }
 
     fn host(url: &str) -> String {

@@ -9,6 +9,7 @@
 //! Field names are camelCase, as the TypeScript Worker writes them: both
 //! Workers feed the same queue and Core reads one shape.
 
+use crate::agentic::FACTORY_CHANNEL;
 use crate::ai_gateway::InferenceResult;
 use crate::config::Config;
 use crate::failure::console;
@@ -16,7 +17,7 @@ use crate::model_router::{tier_name, Reach};
 use crate::platform::{HttpRequest, Platform};
 use crate::provenance::{conversation_trainable, license_class_name};
 use crate::types::{
-    AuthContext, GroundChunk, Scope, SinkDatabase, SinkMessage, Tier, STORE_SCHEMA_VERSION,
+    AuthContext, GroundChunk, Message, Scope, SinkDatabase, SinkMessage, Tier, STORE_SCHEMA_VERSION,
 };
 use serde_json::{json, Map, Value};
 
@@ -80,8 +81,9 @@ fn reach_value(reach: Option<Reach>) -> Value {
     reach.map_or(Value::Null, |r| r.as_str().into())
 }
 
-/// Everything the conversation row is built from. `messages` is the request's
-/// `messages` exactly as the caller sent it.
+/// Everything the conversation row is built from. `messages` is the
+/// conversation as it was read: cut to the window (`limits.rs`), and with no
+/// field the gateway does not know.
 pub struct ConversationInput<'a> {
     pub auth: &'a AuthContext,
     pub request_id: &'a str,
@@ -89,7 +91,7 @@ pub struct ConversationInput<'a> {
     pub surface: Option<&'a str>,
     pub scope: Scope,
     pub language: Option<&'a str>,
-    pub messages: &'a Value,
+    pub messages: &'a [Message],
     pub result: &'a InferenceResult,
     pub chunks: &'a [GroundChunk],
     /// The tier that was called, after the reach clamp.
@@ -141,7 +143,7 @@ pub fn conversation_doc(c: &ConversationInput<'_>) -> SinkMessage {
     }
     put("scope", c.scope.as_str().into());
     put("language", json!(c.language));
-    put("messages", c.messages.clone());
+    put("messages", json!(c.messages));
     put("response", r.text.clone().into());
     put("citations", Value::Array(citations));
     put("teacherModel", format!("{}/{}", r.provider, r.model).into());
@@ -332,26 +334,26 @@ fn with_required(endpoint: &str, event: Value) -> Map<String, Value> {
     doc
 }
 
-/// Web chat traffic (`X-Shamwari-Channel: pwa`, any case). The marker is the
-/// channel name, so SMS and USSD are not caught by it.
-pub fn is_pwa(channel_header: Option<&str>) -> bool {
-    channel_header.is_some_and(|h| h.to_lowercase() == "pwa")
+/// Traffic whose content stays off the server: the web chat (owner decision,
+/// 2026-10-31) and the factory. The marker is the channel's name in
+/// `X-Shamwari-Channel`, in any case, so SMS and USSD are not caught by it.
+pub fn keeps_no_content(channel_header: Option<&str>) -> bool {
+    channel_header.is_some_and(|h| ["pwa", FACTORY_CHANNEL].contains(&h.to_lowercase().as_str()))
 }
 
 /// Where an answered request's documents go: `(queued, metered)`.
 ///
-/// The web chat keeps no content on the server (owner decision, 2026-10-31):
-/// no conversation document, so no message or answer text is stored and
+/// With `no_content` ([`keeps_no_content`]) there is no conversation document, so no message or answer text is stored and
 /// nothing from it can become training material. Usage events go to the meter
 /// (`keys::usage_meter`, which may be the Servers API); everything else stays
 /// on the sink queue.
 pub fn split_for_delivery(
     sink: Vec<SinkMessage>,
-    pwa: bool,
+    no_content: bool,
 ) -> (Vec<SinkMessage>, Vec<SinkMessage>) {
     let sink: Vec<SinkMessage> = sink
         .into_iter()
-        .filter(|m| !(pwa && m.collection == "conversations"))
+        .filter(|m| !(no_content && m.collection == "conversations"))
         .collect();
     sink.into_iter()
         .partition(|m| m.collection != "usageEvents")
@@ -584,6 +586,7 @@ mod tests {
     use crate::platform::HttpResponse;
     use crate::testing::{block_on, FakePlatform};
     use crate::types::LicenseClass;
+    use crate::types::Role;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -877,6 +880,7 @@ mod tests {
             tier: "community".into(),
             monthly_token_cap: 100_000,
             scopes: None,
+            capabilities: None,
             training_consent: consent,
         }
     }
@@ -895,6 +899,7 @@ mod tests {
             substituted: false,
             path: InferencePath::Gateway,
             finish_reason: "stop".into(),
+            tool_calls: vec![],
         }
     }
 
@@ -917,7 +922,7 @@ mod tests {
         via_channel: bool,
         looks_personal: bool,
     ) -> SinkMessage {
-        let messages = json!([{ "role": "user", "content": "What does section 48 say?" }]);
+        let messages = [Message::new(Role::User, "What does section 48 say?")];
         conversation_doc(&ConversationInput {
             auth: a,
             request_id: "req-1",
@@ -1099,9 +1104,10 @@ mod tests {
         let (q, m) = split_for_delivery(vec![convo, usage.clone()], true);
         assert!(q.is_empty());
         assert_eq!(m, [usage]);
-        assert!(is_pwa(Some("PWA")));
-        assert!(!is_pwa(Some("sms")));
-        assert!(!is_pwa(None));
+        assert!(keeps_no_content(Some("PWA")));
+        assert!(keeps_no_content(Some("Factory")));
+        assert!(!keeps_no_content(Some("sms")));
+        assert!(!keeps_no_content(None));
     }
 
     #[test]
