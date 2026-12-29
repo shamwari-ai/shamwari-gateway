@@ -13,8 +13,9 @@ use crate::agentic::FACTORY_CHANNEL;
 use crate::ai_gateway::InferenceResult;
 use crate::config::Config;
 use crate::failure::console;
+use crate::keys::{SERVERS_API_BINDING, SERVERS_API_BINDING_ORIGIN};
 use crate::model_router::{tier_name, Reach};
-use crate::platform::{HttpRequest, Platform};
+use crate::platform::{HttpRequest, HttpResponse, Platform};
 use crate::provenance::{conversation_trainable, license_class_name};
 use crate::types::{
     AuthContext, GroundChunk, Message, Scope, SinkDatabase, SinkMessage, Tier, STORE_SCHEMA_VERSION,
@@ -430,12 +431,15 @@ fn error_code(text: &str) -> String {
 }
 
 /// What [`drain`] settled. The queue handler acknowledges every index in
-/// `acked`; when `error` is set it then fails, so the queue retries whatever
-/// is not acknowledged (five times, then the DLQ).
+/// `acked` and hands back every one in `retry`; when `error` is set it then
+/// fails, so the queue retries whatever is not acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Drained {
     /// Indexes into the batch, in the order they were settled.
     pub acked: Vec<usize>,
+    /// Refused for good. Handed back one by one, so that after its retries
+    /// each is in the DLQ, where it can be mended and sent again.
+    pub retry: Vec<usize>,
     pub error: Option<String>,
 }
 
@@ -445,17 +449,27 @@ struct Parked {
     error: String,
 }
 
-/// Hand a batch (up to 100) to Core, which owns the data-layer connection.
+/// Storing a conversation is not consent to train on it. A row marked trainable
+/// must itself say that the person agreed; anything but an explicit true is no.
+/// This is the second check, after the one that wrote the row
+/// ([`conversation_doc`]), and works from the stored record alone.
+fn lacks_consent(m: &SinkMessage) -> bool {
+    let says = |k: &str| m.doc.get(k) == Some(&Value::Bool(true));
+    says("trainingEligible") && !says("trainingConsent")
+}
+
+/// Hand a batch (up to 100) to the Servers API, which owns the database, over
+/// its service binding. Without the binding it goes to Core.
 ///
 /// - Transient (a 5xx, 429, a refused credential, a missing route, or no
 ///   answer at all): an error. The queue retries what has not been
-///   acknowledged. Nothing is lost, and a Core outage becomes a backlog.
+///   acknowledged, five times, then the DLQ. Nothing is lost, and an outage
+///   becomes a backlog.
 /// - Permanent (400, 409, 413, 422: a poison or conflicting document): the
-///   batch is split in half until the bad document is alone; the good ones are
-///   stored and acknowledged, and the bad one is acknowledged too, after
-///   logging its identifiers. It is dropped and the log line is the record.
-/// - If EVERY document in a batch of more than one is refused, that is a fault
-///   (a Core/API mismatch), not poison. Nothing is dropped: it is an error.
+///   batch is split in half until the bad document is alone. The good ones are
+///   stored and acknowledged. The bad one is logged by its identifiers and
+///   handed back by itself. A refused record is never dropped: the refusal may
+///   be our fault.
 pub async fn drain<P: Platform>(p: &P, cfg: &Config, batch: &[SinkMessage]) -> Drained {
     let mut by_db: Vec<(SinkDatabase, Vec<usize>)> = Vec::new();
     for (i, m) in batch.iter().enumerate() {
@@ -465,9 +479,23 @@ pub async fn drain<P: Platform>(p: &P, cfg: &Config, batch: &[SinkMessage]) -> D
         }
     }
 
+    // One database refusing its records must not hold back another's: each is
+    // tried, and the first failure is the batch's.
     let mut out = Drained::default();
     for (database, entries) in by_db {
-        let mut parked = Vec::new();
+        // Core refuses these itself; the Servers API does not look at consent,
+        // so ask here.
+        let (without, entries): (Vec<usize>, Vec<usize>) = entries
+            .into_iter()
+            .partition(|&i| cfg.servers_api_binding && lacks_consent(&batch[i]));
+        let mut parked: Vec<Parked> = without
+            .into_iter()
+            .map(|index| Parked {
+                index,
+                status: 400,
+                error: "missing_training_consent".into(),
+            })
+            .collect();
         if let Err(e) = send(
             p,
             cfg,
@@ -479,18 +507,8 @@ pub async fn drain<P: Platform>(p: &P, cfg: &Config, batch: &[SinkMessage]) -> D
         )
         .await
         {
-            out.error = Some(e);
-            return out;
-        }
-        if parked.is_empty() {
+            out.error.get_or_insert(e);
             continue;
-        }
-        if parked.len() == entries.len() && entries.len() > 1 {
-            out.error = Some(format!(
-                "sink {}: every document in the batch was refused",
-                parked[0].status
-            ));
-            return out;
         }
         for pk in parked {
             let m = &batch[pk.index];
@@ -502,10 +520,33 @@ pub async fn drain<P: Platform>(p: &P, cfg: &Config, batch: &[SinkMessage]) -> D
                 safe(Some(&Value::String(m.collection.clone()))),
                 safe(m.doc.get("requestId"))
             ));
-            out.acked.push(pk.index);
+            out.retry.push(pk.index);
         }
     }
     out
+}
+
+/// One write of the batch, to whoever keeps the records.
+async fn write<P: Platform>(p: &P, cfg: &Config, body: String) -> Result<HttpResponse, String> {
+    let mut req = HttpRequest {
+        method: "POST".into(),
+        url: format!("{SERVERS_API_BINDING_ORIGIN}/v1/shamwari/sink"),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: Some(body),
+        // An API that accepts the connection and never answers must not hold
+        // the queue consumer: cut off, the batch is retried later.
+        timeout_ms: Some(SINK_TIMEOUT_MS),
+    };
+    if cfg.servers_api_binding {
+        // No key and no token. The binding's `props` (wrangler.toml) name this
+        // gateway, and only somebody who can deploy to the account sets them.
+        return p.fetch_service(SERVERS_API_BINDING, req).await;
+    }
+    let (url, token) = (&cfg.core_url, &cfg.shamwari_core_token);
+    req.url = format!("{}/sink/bulk", url.as_deref().unwrap_or_default());
+    let bearer = format!("Bearer {}", token.as_deref().unwrap_or_default());
+    req.headers.push(("Authorization".into(), bearer));
+    p.fetch(req).await
 }
 
 /// Stores what it can, acknowledging as it goes; collects permanently refused
@@ -536,26 +577,7 @@ async fn send<P: Platform>(
             }
         }
         let body = json!({ "database": database, "collections": collections });
-        let res = p
-            .fetch(HttpRequest {
-                method: "POST".into(),
-                url: format!("{}/sink/bulk", cfg.core_url.as_deref().unwrap_or_default()),
-                headers: vec![
-                    ("Content-Type".into(), "application/json".into()),
-                    (
-                        "Authorization".into(),
-                        format!(
-                            "Bearer {}",
-                            cfg.shamwari_core_token.as_deref().unwrap_or_default()
-                        ),
-                    ),
-                ],
-                body: Some(body.to_string()),
-                // A Core that accepts the connection and never answers must not
-                // hold the queue consumer: cut off, the batch is retried later.
-                timeout_ms: Some(SINK_TIMEOUT_MS),
-            })
-            .await?;
+        let res = write(p, cfg, body.to_string()).await?;
 
         if res.ok() {
             acked.extend(part.iter().copied());
@@ -583,7 +605,6 @@ async fn send<P: Platform>(
 mod tests {
     use super::*;
     use crate::ai_gateway::InferencePath;
-    use crate::platform::HttpResponse;
     use crate::testing::{block_on, FakePlatform};
     use crate::types::LicenseClass;
     use crate::types::Role;
@@ -680,8 +701,10 @@ mod tests {
             let mut stored = c.borrow().stored.clone();
             stored.sort();
             assert_eq!(stored, ["r1", "r2", "r4", "r5"]);
-            // Every message is settled once and none is left to retry or to reach the DLQ.
-            assert_eq!(ids_of(&b, &out.acked), ["r1", "r2", "r3", "r4", "r5"]);
+            // Only the refused one goes back, on its way to the DLQ. It is never
+            // acknowledged unsaved.
+            assert_eq!(ids_of(&b, &out.acked), ["r1", "r2", "r4", "r5"]);
+            assert_eq!(ids_of(&b, &out.retry), ["r3"]);
         }
     }
 
@@ -697,25 +720,23 @@ mod tests {
     }
 
     #[test]
-    fn treats_a_batch_where_every_document_is_refused_as_a_fault_nothing_is_dropped() {
-        let p = FakePlatform::new();
-        let c = core(&p, &["r1", "r2", "r3", "r4"], 422);
-        console::take();
-        let out = block_on(drain(&p, &cfg(), &docs(&["r1", "r2", "r3", "r4"])));
-        assert!(out.error.as_deref().unwrap().contains("sink 422"));
-        assert!(out.acked.is_empty());
-        assert!(c.borrow().stored.is_empty());
-        assert!(!errors_logged().contains("parked"));
+    fn drops_nothing_when_all_of_a_batch_are_refused_the_refusal_may_be_our_fault() {
+        for ids in [&["r1"][..], &["r1", "r2", "r3", "r4"]] {
+            let p = FakePlatform::new();
+            let c = core(&p, ids, 422);
+            let b = docs(ids);
+            let out = block_on(drain(&p, &cfg(), &b));
+            assert!(c.borrow().stored.is_empty());
+            assert_eq!((out.acked.len(), out.error), (0, None));
+            assert_eq!(ids_of(&b, &out.retry), ids);
+        }
     }
 
     #[test]
-    fn still_drops_a_lone_refused_document() {
+    fn does_not_send_a_refused_document_again_within_the_same_delivery() {
         let p = FakePlatform::new();
         let c = core(&p, &["r1"], 400);
-        let out = block_on(drain(&p, &cfg(), &docs(&["r1"])));
-        assert_eq!(out.acked, [0]);
-        assert_eq!(out.error, None);
-        // Not retried: one call.
+        block_on(drain(&p, &cfg(), &docs(&["r1"])));
         assert_eq!(c.borrow().calls, 1);
     }
 
@@ -769,7 +790,7 @@ mod tests {
         let mut stored = c.borrow().stored.clone();
         stored.sort();
         assert_eq!(stored, ["p1", "r1"]);
-        assert_eq!(out.acked.len(), 3);
+        assert_eq!((out.acked, out.retry), (vec![0, 1], vec![2]));
     }
 
     // A transient failure retries as before.
@@ -829,8 +850,8 @@ mod tests {
         let out = block_on(drain(&p, &cfg(), &docs(&["r1", "r2", "r3"])));
         assert!(out.error.as_deref().unwrap().starts_with("sink 503"));
         assert!(*n.borrow() > 1);
-        // r1 was parked inside `send` but never acknowledged: it is retried with the rest.
-        assert!(out.acked.is_empty());
+        // r1 was refused but the batch fails: it is retried with the rest.
+        assert!(out.acked.is_empty() && out.retry.is_empty());
     }
 
     // A good batch.
@@ -867,6 +888,107 @@ mod tests {
         let body: Value = serde_json::from_str(reqs[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["database"], "shamwari");
         assert_eq!(body["collections"]["conversations"][0]["requestId"], "r1");
+    }
+
+    // Over the Servers API binding.
+
+    /// The Servers API over its binding, answering these statuses in turn, then 200.
+    fn servers(statuses: &[u16]) -> (FakePlatform, Config) {
+        let p = FakePlatform::new();
+        let left = RefCell::new(statuses.to_vec());
+        p.on_fn(move |_| {
+            let mut left = left.borrow_mut();
+            let status = if left.is_empty() { 200 } else { left.remove(0) };
+            Some(Ok(HttpResponse {
+                status,
+                headers: vec![],
+                body: r#"{"written":{}}"#.into(),
+            }))
+        });
+        let live = Config {
+            servers_api_binding: true,
+            ..cfg()
+        };
+        (p, live)
+    }
+
+    #[test]
+    fn over_the_binding_the_batch_goes_with_no_key_and_no_token() {
+        let (p, live) = servers(&[]);
+        let out = block_on(drain(&p, &live, &docs(&["r1", "r2"])));
+        assert_eq!(out.acked, [0, 1]);
+        assert_eq!(*p.services.borrow(), [SERVERS_API_BINDING]);
+        let reqs = p.requests.borrow();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].url.ends_with("/v1/shamwari/sink"));
+        let headers = [("Content-Type".to_owned(), "application/json".to_owned())];
+        assert_eq!(reqs[0].headers, headers);
+        let body: Value = serde_json::from_str(reqs[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["database"], "shamwari");
+        assert_eq!(
+            body["collections"]["conversations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn one_database_is_saved_when_the_other_refuses_its_records() {
+        let (p, live) = servers(&[503, 200]);
+        let usage = SinkMessage {
+            database: SinkDatabase::Platform,
+            collection: "usageEvents".into(),
+            doc: json!({ "requestId": "p1" }).as_object().unwrap().clone(),
+        };
+        let out = block_on(drain(&p, &live, &[doc("r1", json!({})), usage]));
+        assert!(out.error.unwrap().starts_with("sink 503"));
+        assert_eq!(out.acked, [1]);
+    }
+
+    #[test]
+    fn the_batch_is_kept_when_the_servers_api_does_not_know_the_gateway() {
+        let (p, live) = servers(&[401]);
+        let out = block_on(drain(&p, &live, &docs(&["r1"])));
+        assert!(out.error.unwrap().starts_with("sink 401"));
+        assert!(out.acked.is_empty());
+    }
+
+    #[test]
+    fn a_trainable_record_that_does_not_carry_consent_is_never_sent_and_the_rest_is_stored() {
+        let (p, live) = servers(&[]);
+        console::take();
+        let trainable = json!({ "trainingEligible": true });
+        let b = vec![
+            doc("plain", json!({})),
+            doc(
+                "agreed",
+                json!({ "trainingEligible": true, "trainingConsent": true }),
+            ),
+            doc("absent", trainable.clone()),
+            doc(
+                "refused",
+                json!({ "trainingEligible": true, "trainingConsent": false }),
+            ),
+            doc(
+                "mangled",
+                json!({ "trainingEligible": true, "trainingConsent": "yes" }),
+            ),
+        ];
+        let out = block_on(drain(&p, &live, &b));
+        assert_eq!((out.acked, out.retry), (vec![0, 1], vec![2, 3, 4]));
+        let sent = p.requests.borrow()[0].body.clone().unwrap();
+        assert!(sent.contains("agreed") && !sent.contains("mangled"));
+        let text = errors_logged();
+        assert!(text.contains("error=missing_training_consent"));
+        assert!(!text.contains("PRIVATE TEXT"));
+
+        // Nothing is sent, and nothing dropped, when every record lacks it.
+        let (p, live) = servers(&[]);
+        let out = block_on(drain(&p, &live, &[doc("r1", trainable)]));
+        assert_eq!((out.acked.len(), out.retry), (0, vec![0]));
+        assert!(p.requests.borrow().is_empty());
     }
 
     // The documents, and Rule 2 on them.

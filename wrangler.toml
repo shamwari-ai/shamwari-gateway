@@ -52,9 +52,12 @@ secret_name = "NYUCHI_AI_GATEWAY_TOKEN"
 # The Servers API (nyuchi/nyuchi-servers-api), by service binding to its edge
 # Worker: keys, usage, quotas and Ground go over it and never leave Cloudflare,
 # so no public hostname is configured here (docs/rust-port.md, The cutover).
+# `props` name this gateway: they, and no key, are what lets it write the sink
+# (src/sink.rs) and ask for a person's plan (src/plan.rs).
 [[services]]
 binding = "SERVERS_API"
 service = "nyuchi-servers-api-edge"
+props = { caller = "shamwari-gateway" }
 
 # Plugins, the official MCP servers (src/mcp.rs): `shamwari-plugins` in
 # shamwari-ai/shamwari. `props` name this gateway, and the plugins Worker

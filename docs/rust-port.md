@@ -88,15 +88,14 @@ included.
 Read from the TypeScript gateway at `d94c6b1` (2026-12-29). It keeps growing, so
 read it again before the cutover.
 
-| What                                                                                 | TypeScript                  | State here                |
-| ------------------------------------------------------------------------------------ | --------------------------- | ------------------------- |
-| Which details a person has still to give (`GET /v1/profile/missing`, new 2026-12-29) | `profile.ts`                | not started               |
-| Request metrics                                                                      | `metrics.ts`                | not started               |
-| Public docs search (off in production)                                               | `ai-search.ts`              | not started               |
-| The sink over the `SERVERS_API` binding, with no key                                 | `servers-api.ts`, `sink.ts` | still writes to Core      |
-| The exact models a caller may name                                                   | `models.ts`                 | draft, #31                |
-| The commit in `/health`                                                              | `index.ts`                  | not started               |
-| Changes since November to modules marked done above                                  | all of them                 | not compared line by line |
+| What                                                                                 | TypeScript     | State here                |
+| ------------------------------------------------------------------------------------ | -------------- | ------------------------- |
+| Which details a person has still to give (`GET /v1/profile/missing`, new 2026-12-29) | `profile.ts`   | not started               |
+| Request metrics                                                                      | `metrics.ts`   | not started               |
+| Public docs search (off in production)                                               | `ai-search.ts` | not started               |
+| The exact models a caller may name                                                   | `models.ts`    | draft, #31                |
+| The commit in `/health`                                                              | `index.ts`     | not started               |
+| Changes since November to modules marked done above                                  | all of them    | not compared line by line |
 
 ## The two rules
 
@@ -146,10 +145,10 @@ From the wiring (this change):
   500, or passes an unknown role on to the provider. An empty or missing list
   is still `400 messages_required`, and a body of JSON `null` is still the
   500 `internal_error`.
-- **The queue consumer** acknowledges a message whose body cannot be read as a
-  sink message and logs `sink parked a document: status=400
-error=unreadable_message` (no identifiers). TypeScript would send it to
-  Core, which refuses it as a 400, and park it the same way.
+- **The queue consumer** hands back a message whose body cannot be read as a
+  sink message, so that it ends in the DLQ, and logs `sink parked a document:
+status=400 error=unreadable_message` (no identifiers). TypeScript would send
+  it to the Servers API, which refuses it, and hand it back the same way.
 - **String handling.** The trim in `auth.rs` (the bearer token, the price
   keys) and in the channels' input now uses JavaScript's whitespace set, so
   U+0085 is no longer trimmed and U+FEFF is, as in TypeScript.
@@ -254,7 +253,7 @@ custom_domain = true }]` to `wrangler.toml` here, and remove the `routes`
    `script_name = "shamwari-gateway"`. Until then this Worker has no binding
    and a signed-in person has the monthly cap. Add the `LIMITS` dataset
    (`shamwari_limits`) with it.
-5. **Turn the sink on** once it has a home (step 6): set `SINK_ENABLED =
+5. **Turn the sink on**: set `SINK_ENABLED =
 "true"` (or remove it) here.
 6. **Set the secrets** on `shamwari-gateway-rs`: `CHANNEL_WEBHOOK_SECRET`,
    `CHANNEL_API_KEY`, and the Servers API credential, `SERVERS_API_TOKEN` and
@@ -268,8 +267,7 @@ custom_domain = true }]` to `wrangler.toml` here, and remove the `routes`
    over the binding, and nothing waits on Core. Ground then serves every
    caller, a signed-in person and an API key alike, with the gateway's service
    credential and the owner named in `x-shamwari-person` (shamwari#266). The
-   sink still writes to Core's `/sink/bulk` until the Servers API serves it
-   (nyuchi-servers-api#46), so keep `SINK_ENABLED = "false"` until then.
+   sink needs no key: the binding's `props` name this gateway.
 7. **Soak.** Watch Workers Logs, the `shamwari-sink` backlog and DLQ, and
    `platform.serviceHealth` for at least a week, with the TypeScript Worker
    still deployed (no route) so a rollback is moving the route back.
