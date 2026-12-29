@@ -17,8 +17,12 @@ use crate::limits::cap_embedding_text;
 use crate::live::{ask_live, LiveFacts};
 use crate::own_sites::{rank_own_sites, search_own_sites};
 use crate::platform::Platform;
+use crate::repositories::{
+    is_repository, quote_repository, repository_context, ChosenRepository, RepositoryContext,
+    REPOSITORY_NOTE,
+};
 use crate::scope::{provider_scope, Destination, ScopeRefusal, ScopeResolution};
-use crate::types::{GroundChunk, Message, Role, Scope};
+use crate::types::{AuthContext, GroundChunk, Message, Role, Scope};
 use serde_json::{json, Map, Value};
 use std::future::Future;
 
@@ -62,6 +66,15 @@ pub struct GroundResult {
     /// side says yes. False when Core could not be asked (the gateway's own
     /// view still applies).
     pub core_needs_own_information: bool,
+    /// What the project's repositories gave. `None` when they were not asked.
+    pub repositories: Option<RepositoryContext>,
+}
+
+/// The GitHub repositories of the project a chat is in, and who is asking.
+#[derive(Clone, Copy)]
+pub struct Chosen<'a> {
+    pub repositories: &'a [ChosenRepository],
+    pub auth: &'a AuthContext,
 }
 
 impl GroundResult {
@@ -73,12 +86,16 @@ impl GroundResult {
             hit: false,
             unavailable,
             core_needs_own_information,
+            repositories: None,
         }
     }
 }
 
 /// One passage as the model sees it: `[n] Title — Heading — Authority
 /// (effective date)`, the link, then the text.
+///
+/// A file's path was written by the repository's owner too, so it goes inside
+/// the quoting with the text, and so does its link, which holds the path.
 pub fn context_line(n: usize, c: &GroundChunk) -> String {
     let cite = [
         Some(c.title.as_str()),
@@ -98,6 +115,10 @@ pub fn context_line(n: usize, c: &GroundChunk) -> String {
         Some(u) if !u.is_empty() => format!("\nLink: {u}"),
         _ => String::new(),
     };
+    if is_repository(c) {
+        let text = quote_repository(&format!("{}{link}\n{}", c.title, c.content));
+        return format!("[{n}] {}{eff}\n{text}", c.authority);
+    }
     format!("[{n}] {cite}{eff}{link}\n{}", c.content)
 }
 
@@ -113,7 +134,14 @@ pub fn sources(chunks: &[GroundChunk], notes: &[String]) -> String {
         .join("\n\n");
     let mut parts = Vec::new();
     if !chunks.is_empty() {
-        parts.push(format!("--- SOURCES ---\n{context}\n--- END SOURCES ---"));
+        let quoted = if chunks.iter().any(is_repository) {
+            format!("{REPOSITORY_NOTE}\n\n")
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "--- SOURCES ---\n{quoted}{context}\n--- END SOURCES ---"
+        ));
     }
     if !notes.is_empty() {
         parts.push(format!("--- FOR THIS QUESTION ---\n{}", notes.join("\n")));
@@ -201,6 +229,7 @@ pub async fn ground<P, F, Fut>(
     person_token: Option<&str>,
     // The caller will answer from Ground alone, so it is worth waiting for.
     extractive: bool,
+    chosen: Option<Chosen<'_>>,
 ) -> Result<GroundResult, ScopeRefusal>
 where
     P: Platform,
@@ -363,8 +392,28 @@ where
     // A live fact is the direct answer to what was asked, so it goes first.
     chunks.splice(0..0, live.chunks);
 
+    // The project's repositories (`repositories.rs`), under the same Rule 1
+    // gate, and only once Core has agreed that the question is not about the
+    // person: which files are read would tell GitHub what was asked about.
+    // When Core could not be asked, the reader is told, and leaves private
+    // repositories alone. Extractive mode answers with vetted passages word
+    // for word, which a repository's text is not.
+    let may_read = cloud_may_see && scope == Scope::Platform && !extractive && !core_needs;
+    let read = match chosen.filter(|_| may_read) {
+        Some(c) => {
+            Some(repository_context(p, c.auth, c.repositories, question, !unavailable).await)
+        }
+        None => None,
+    };
+    if let Some(read) = &read {
+        chunks.extend(read.chunks.iter().cloned());
+    }
+
     if chunks.is_empty() && live.notes.is_empty() {
-        return Ok(GroundResult::ungrounded(unavailable, core_needs));
+        return Ok(GroundResult {
+            repositories: read,
+            ..GroundResult::ungrounded(unavailable, core_needs)
+        });
     }
     let sources = sources(&chunks, &live.notes);
     Ok(GroundResult {
@@ -374,6 +423,7 @@ where
         unavailable: chunks.is_empty() && unavailable,
         chunks,
         core_needs_own_information: core_needs,
+        repositories: read,
     })
 }
 
@@ -489,6 +539,7 @@ mod tests {
             Some("sn"),
             None,
             false,
+            None,
         ))
     }
 
@@ -858,6 +909,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         ))
         .unwrap();
         assert_eq!(r, GroundResult::ungrounded(false, false));
@@ -883,6 +935,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         ))
         .unwrap();
         assert_eq!(core.seen.borrow()[0]["query"], "second");
@@ -930,6 +983,7 @@ mod tests {
             None,
             Some("tok.en"),
             false,
+            None,
         ))
         .unwrap();
         assert!(r.unavailable);

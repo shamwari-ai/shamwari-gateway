@@ -43,9 +43,15 @@ pub struct FakePlatform {
     pub people: RefCell<HashMap<String, PersonStore>>,
     /// The usage objects do not answer.
     pub people_down: Cell<bool>,
+    /// Answers a Rate Limiting binding, asked (limiter, key). Unset: nobody may.
+    pub limiter: RefCell<Option<Box<Limiter>>>,
+    /// Every slot asked for: (limiter, key).
+    pub slots: RefCell<Vec<(String, String)>>,
     /// Every Analytics Engine data point: (dataset, point).
     pub points: RefCell<Vec<(String, Value)>>,
 }
+
+type Limiter = dyn Fn(&str, &str) -> Result<bool, String>;
 
 /// The storage of one person's usage object.
 #[derive(Debug, Clone, Default)]
@@ -178,6 +184,16 @@ impl Platform for FakePlatform {
         let out = count_or_read(&store, now, req.body.as_deref()).await;
         self.people.borrow_mut().insert(name.to_owned(), store);
         out
+    }
+
+    async fn take_slot(&self, limiter: &str, key: &str) -> Result<bool, String> {
+        self.slots
+            .borrow_mut()
+            .push((limiter.to_owned(), key.to_owned()));
+        match self.limiter.borrow().as_ref() {
+            Some(l) => l(limiter, key),
+            None => Ok(false),
+        }
     }
 
     async fn write_point(&self, dataset: &str, point: &Value) {

@@ -7,6 +7,7 @@ mod ground_context;
 mod handlers;
 mod idempotency;
 mod models;
+mod repositories;
 mod responses;
 mod router;
 mod stream;

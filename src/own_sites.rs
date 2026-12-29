@@ -1248,6 +1248,7 @@ pub(crate) mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         assert!(r.hit);
@@ -1278,6 +1279,7 @@ pub(crate) mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         assert!(p
@@ -1305,6 +1307,7 @@ pub(crate) mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         block_on(ground(
@@ -1317,6 +1320,7 @@ pub(crate) mod tests {
             Some("en"),
             None,
             false,
+            None,
         ))
         .unwrap();
         assert_eq!(p.requests.borrow().len(), 2);
@@ -1347,6 +1351,7 @@ pub(crate) mod tests {
                 Some("en"),
                 None,
                 false,
+                None,
             ))
             .unwrap();
             assert!(

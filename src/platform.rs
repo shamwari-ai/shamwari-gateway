@@ -120,6 +120,13 @@ pub trait Platform {
         Err(format!("no durable object binding {binding}"))
     }
 
+    /// Whether `key` may go on, by a Rate Limiting binding (`limit({ key })`).
+    /// With no such binding nobody may.
+    async fn take_slot(&self, limiter: &str, key: &str) -> Result<bool, String> {
+        let _ = (limiter, key);
+        Ok(false)
+    }
+
     /// One data point for an Analytics Engine dataset (`writeDataPoint`).
     /// Nothing waits for it, and a missing binding is no error.
     async fn write_point(&self, dataset: &str, point: &Value) {

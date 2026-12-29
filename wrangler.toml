@@ -64,6 +64,12 @@ binding = "PLUGINS"
 service = "shamwari-plugins"
 props = { caller = "shamwari-gateway" }
 
+# The Projects module (src/repositories.rs): `shamwari-projects` reads the
+# GitHub repositories chosen for a project.
+[[services]]
+binding = "PROJECTS"
+service = "shamwari-projects"
+
 # Weather, events and places for a general question (src/live.rs):
 # `shamwari-live`. Take this entry out to switch it off.
 [[services]]
@@ -75,6 +81,19 @@ service = "shamwari-live"
 [[services]]
 binding = "CHATS"
 service = "shamwari-chats"
+
+# Rate Limiting bindings, not keys: KV loses counts under a burst. Each person's
+# reads of GitHub repositories, and everybody's together. The numbers are the
+# TypeScript Worker's own namespaces, because both spend one GitHub allowance.
+[[ratelimits]]
+name = "REPOSITORY_LIMITER"
+namespace_id = "457003"
+simple = { limit = 6, period = 60 }
+
+[[ratelimits]]
+name = "REPOSITORY_TOTAL_LIMITER"
+namespace_id = "457004"
+simple = { limit = 9, period = 60 }
 
 [[queues.producers]]
 binding = "SINK"
