@@ -43,6 +43,13 @@ pub struct Prompt<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [Value],
     pub tool_choice: Option<&'a Value>,
+    /// Keeps one chat's calls together, so that the provider still holds the
+    /// start of its prompt (`memory.rs`).
+    pub affinity: Option<&'a str>,
+    /// What the last step sends instead, when the prompt is a long chat: the
+    /// short window. That step has little time left, and a long prompt may be
+    /// what the first one ran out of time on.
+    pub last_step: Option<&'a [Message]>,
 }
 
 impl<'a, M: AsRef<[Message]> + ?Sized> From<&'a M> for Prompt<'a> {
@@ -51,6 +58,8 @@ impl<'a, M: AsRef<[Message]> + ?Sized> From<&'a M> for Prompt<'a> {
             messages: messages.as_ref(),
             tools: &[],
             tool_choice: None,
+            affinity: None,
+            last_step: None,
         }
     }
 }
@@ -269,6 +278,9 @@ pub fn gateway_request(
     ];
     if skip_cache {
         headers.push(("cf-aig-skip-cache".to_owned(), "true".to_owned()));
+    }
+    if let Some(affinity) = prompt.affinity {
+        headers.push(("x-session-affinity".to_owned(), affinity.to_owned()));
     }
     let mut body = json!({
         "model": format!("dynamic/{}", cfg.cf_route_name.as_deref().unwrap_or_default()),
@@ -501,7 +513,8 @@ pub fn workers_ai_text(out: &Value) -> String {
 /// The input [`via_workers_ai`] gives the binding. `max_tokens` only when a
 /// reach asks for less: a request with no reach is sent exactly as before.
 pub fn workers_ai_input(prompt: Prompt<'_>, max_tokens: u32, stream: bool) -> Value {
-    let mut input = json!({ "messages": prompt.messages, "reasoning_effort": REASONING_EFFORT });
+    let messages = prompt.last_step.unwrap_or(prompt.messages);
+    let mut input = json!({ "messages": messages, "reasoning_effort": REASONING_EFFORT });
     if stream {
         input["stream"] = json!(true);
     }
