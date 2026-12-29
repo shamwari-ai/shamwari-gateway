@@ -87,14 +87,14 @@ included.
 
 ## What is left
 
-Read from the TypeScript gateway at `d94c6b1` (2026-12-29). It keeps growing, so
-read it again before the cutover.
+Read from the TypeScript gateway at `d94c6b1` (2026-12-29), and every change to it
+since the port began was compared with what is here. It keeps growing, so read it
+again before the cutover.
 
-| What                                                | TypeScript     | State here                |
-| --------------------------------------------------- | -------------- | ------------------------- |
-| Public docs search (off in production)              | `ai-search.ts` | not started               |
-| The exact models a caller may name                  | `models.ts`    | draft, #31                |
-| Changes since November to modules marked done above | all of them    | not compared line by line |
+| What                                   | TypeScript     | State here  |
+| -------------------------------------- | -------------- | ----------- |
+| Public docs search (off in production) | `ai-search.ts` | not started |
+| The exact models a caller may name     | `models.ts`    | draft, #31  |
 
 ## The two rules
 
@@ -141,12 +141,8 @@ From the wiring (this change):
   latency (a few ms to the queue; up to the 2 s Servers API timeout when that
   meter is on) is added to it. A streamed one does not: they run after its last
   event. What is written, and what a failure does, is unchanged.
-- **Malformed `messages`.** A `messages` value that is not a list of
-  `{role: system|user|assistant, content: string}` is a
-  `400 {"error":"invalid_messages"}`. TypeScript trusts the shape: it answers
-  500, or passes an unknown role on to the provider. An empty or missing list
-  is still `400 messages_required`, and a body of JSON `null` is still the
-  500 `internal_error`.
+  Keeping a record, a stored retry or its marker is given at most 2 s, so a
+  queue or a store that hangs cannot hold the answer.
 - **The queue consumer** hands back a message whose body cannot be read as a
   sink message, so that it ends in the DLQ, and logs `sink parked a document:
 status=400 error=unreadable_message` (no identifiers). TypeScript would send

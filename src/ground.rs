@@ -8,6 +8,7 @@
 //! [`crate::gateway::handle_ground_context`].
 
 use crate::config::Config;
+use crate::failure::console;
 use crate::ground_store::{
     ground_search, ground_store_configured, servers_ground_configured, servers_ground_search,
     GroundQuery,
@@ -16,15 +17,20 @@ use crate::lang::js;
 use crate::limits::cap_embedding_text;
 use crate::live::{ask_live, LiveFacts};
 use crate::own_sites::{rank_own_sites, search_own_sites};
-use crate::platform::Platform;
+use crate::platform::{within, Platform};
 use crate::repositories::{
     is_repository, quote_repository, repository_context, ChosenRepository, RepositoryContext,
     REPOSITORY_NOTE,
 };
 use crate::scope::{provider_scope, Destination, ScopeRefusal, ScopeResolution};
 use crate::types::{AuthContext, GroundChunk, Message, Role, Scope};
+use futures_channel::oneshot;
 use serde_json::{json, Map, Value};
 use std::future::Future;
+
+/// Embedding is usually well under a second; a Workers AI call that hangs must
+/// not hold Ground.
+pub const EMBED_TIMEOUT_MS: u32 = 4_000;
 
 /// Shamwari's standing instructions to the model (owner review, 2026-11-23).
 ///
@@ -163,22 +169,36 @@ async fn embed<P: Platform>(
     decision: &ScopeResolution,
 ) -> Result<Result<Vec<f64>, String>, ScopeRefusal> {
     provider_scope(decision.scope, decision.destination)?;
-    let Some(model) = cfg.get(&cfg.embedding_model) else {
-        return Ok(Err("no embedding model".into()));
-    };
-    Ok(
-        match p
-            .ai_run(model, &json!({ "text": [cap_embedding_text(text)] }), None)
-            .await
-        {
-            Ok(out) => out
-                .get("data")
-                .and_then(|d| d.get(0))
-                .and_then(vector)
-                .ok_or_else(|| "embedding failed".to_owned()),
-            Err(e) => Err(e),
-        },
-    )
+    let texts = [text.to_owned()];
+    Ok(vectors(p, cfg, &texts).await.and_then(|vs| {
+        vs.into_iter()
+            .next()
+            .ok_or_else(|| "embedding failed".to_owned())
+    }))
+}
+
+/// The embedding model's vectors for these texts, within a time limit. The
+/// caller has already asked [`provider_scope`].
+async fn vectors<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    texts: &[String],
+) -> Result<Vec<Vec<f64>>, String> {
+    let model = cfg
+        .get(&cfg.embedding_model)
+        .ok_or_else(|| "no embedding model".to_owned())?;
+    let texts: Vec<String> = texts.iter().map(|t| cap_embedding_text(t)).collect();
+    let input = json!({ "text": texts });
+    let asked = p.ai_run(model, &input, None);
+    let out = within(p, EMBED_TIMEOUT_MS, "embedding", asked).await?;
+    match out.get("data") {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(vs)) => vs
+            .iter()
+            .map(|v| vector(v).ok_or_else(|| "embedding failed".to_owned()))
+            .collect(),
+        Some(_) => Err("embedding failed".into()),
+    }
 }
 
 /// Core (or the Nyuchi API) must answer for exactly the scope that was asked.
@@ -194,6 +214,7 @@ fn checked(res: &Value, scope: Scope) -> Result<(Vec<GroundChunk>, bool), String
                 .all(|c| c.is_object() && c.get("scope").and_then(Value::as_str) == Some(s))
         });
     if !agrees {
+        console::error("core answered with a scope other than the one asked for");
         return Err("scope mismatch".into());
     }
     let chunks = serde_json::from_value(Value::Array(chunks.cloned().unwrap_or_default()))
@@ -295,15 +316,32 @@ where
         }
     };
 
+    // The question's vector, for the ranking of our own sites. That ranking
+    // and the Ground search need nothing from each other, so neither waits.
+    let (have_vector, question_vector) = oneshot::channel::<Option<Vec<f64>>>();
+    let from_sites = async {
+        let sites = own_sites.await;
+        let vector = question_vector.await.ok().flatten();
+        rank_own_sites(question, sites, vector.as_deref(), |texts| async move {
+            provider_scope(scope, destination).map_err(|e| e.to_string())?;
+            vectors(p, cfg, &texts).await
+        })
+        .await
+    };
+
     let grounded = async {
         let mut embedding: Option<Vec<f64>> = None;
         if cloud_may_see {
             // A refusal is a caller bug, not "Workers AI is down": loud, never
             // a quiet fallback. Any other failure searches by keyword.
-            if let Ok(v) = embed(p, cfg, question, decision).await? {
-                embedding = Some(v);
+            match embed(p, cfg, question, decision).await? {
+                Ok(v) => embedding = Some(v),
+                Err(e) => {
+                    console::warn(&format!("embedding unavailable, searching by keyword {e}"));
+                }
             }
         }
+        let _ = have_vector.send(embedding.clone());
 
         let top_k = js::number(cfg.ground_top_k.as_deref());
         // Core runs $rankFusion over the vector and lexical indexes and
@@ -333,7 +371,7 @@ where
         // checks again before they read anything (scope.rs is the fast path).
         let q = GroundQuery {
             query: question.to_owned(),
-            embedding: embedding.clone(),
+            embedding,
             owner_entity_id: owner_entity_id.to_owned(),
             scope: scope.as_str().to_owned(),
             destination: destination.as_str().to_owned(),
@@ -358,35 +396,21 @@ where
         };
         // Ungrounded is degraded, not broken. Answer anyway and say so.
         let found = res.and_then(|r| checked(&r, scope));
-        Ok::<_, ScopeRefusal>((embedding, found))
+        Ok::<_, ScopeRefusal>(found)
     };
 
-    let (sites, grounded, live) = futures_util::future::join3(own_sites, grounded, live).await;
-    let (embedding, found) = grounded?;
-    let (mut chunks, unavailable, core_needs) = match found {
+    let (from_sites, found, live) = futures_util::future::join3(from_sites, grounded, live).await;
+    let (mut chunks, unavailable, core_needs) = match found? {
         Ok((chunks, needs)) => (chunks, false, needs),
-        Err(_) => (vec![], true, false),
+        Err(e) => {
+            console::warn(&format!("ground unavailable {e}"));
+            (vec![], true, false)
+        }
     };
 
     // Ground first (vetted, held passages), then what our own sites say now,
     // ranked against the question by meaning with the same embedding model
-    // (the same gate applies: `sites` is empty unless the cloud may see it).
-    let from_sites = rank_own_sites(question, sites, embedding.as_deref(), |texts| async move {
-        provider_scope(scope, destination).map_err(|e| e.to_string())?;
-        let model = cfg
-            .get(&cfg.embedding_model)
-            .ok_or_else(|| "no embedding model".to_owned())?;
-        let out = p.ai_run(model, &json!({ "text": texts }), None).await?;
-        match out.get("data") {
-            None | Some(Value::Null) => Ok(vec![]),
-            Some(Value::Array(vs)) => vs
-                .iter()
-                .map(|v| vector(v).ok_or_else(|| "embedding failed".to_owned()))
-                .collect(),
-            Some(_) => Err("embedding failed".into()),
-        }
-    })
-    .await;
+    // (the same gate applies: empty unless the cloud may see it).
     chunks.extend(from_sites);
 
     // A live fact is the direct answer to what was asked, so it goes first.

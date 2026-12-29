@@ -25,6 +25,7 @@ pub struct FakePlatform {
     pub ai_streams: RefCell<Vec<AiStreamResponder>>,
     /// Every timer goes off at once. Off: none ever does.
     pub timers_fire: Cell<bool>,
+    pub faults: RefCell<Vec<(&'static str, Fault)>>,
     /// Every outbound request, in order (over a service binding or not).
     pub requests: RefCell<Vec<HttpRequest>>,
     /// The binding each `fetch_service` call went over, in order.
@@ -58,6 +59,14 @@ type Limiter = dyn Fn(&str, &str) -> Result<bool, String>;
 pub struct PersonStore {
     pub state: RefCell<Option<UsageState>>,
     pub alarm: Cell<Option<i64>>,
+}
+
+/// How a part of the platform is broken.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fault {
+    Fails,
+    /// It never answers. Set `timers_fire` as well.
+    Hangs,
 }
 
 impl UsageStorage for PersonStore {
@@ -118,6 +127,25 @@ impl FakePlatform {
     ) -> &Self {
         self.ai.borrow_mut().push(Box::new(f));
         self
+    }
+}
+
+impl FakePlatform {
+    /// Break the call of this name.
+    pub fn break_part(&self, part: &'static str, fault: Fault) {
+        self.faults.borrow_mut().push((part, fault));
+        if fault == Fault::Hangs {
+            self.timers_fire.set(true);
+        }
+    }
+
+    async fn fault(&self, part: &str) -> Result<(), String> {
+        let faults = self.faults.borrow().clone();
+        match faults.iter().find(|(p, _)| *p == part) {
+            None => Ok(()),
+            Some((_, Fault::Fails)) => Err("broken".into()),
+            Some((_, Fault::Hangs)) => std::future::pending().await,
+        }
     }
 }
 
@@ -225,6 +253,9 @@ impl Platform for FakePlatform {
         input: &Value,
         options: Option<&Value>,
     ) -> Result<Value, String> {
+        if model.contains("bge-m3") {
+            self.fault("embedding").await?;
+        }
         self.ai_calls
             .borrow_mut()
             .push((model.to_owned(), input.clone(), options.cloned()));
@@ -237,10 +268,12 @@ impl Platform for FakePlatform {
     }
 
     async fn kv_get(&self, key: &str) -> Result<Option<String>, String> {
+        self.fault("kv_get").await?;
         Ok(self.kv.borrow().get(key).cloned())
     }
 
     async fn kv_put(&self, key: &str, value: &str, _ttl: Option<u64>) -> Result<(), String> {
+        self.fault("kv_put").await?;
         self.kv
             .borrow_mut()
             .insert(key.to_owned(), value.to_owned());
@@ -248,16 +281,19 @@ impl Platform for FakePlatform {
     }
 
     async fn kv_delete(&self, key: &str) -> Result<(), String> {
+        self.fault("kv_delete").await?;
         self.kv.borrow_mut().remove(key);
         Ok(())
     }
 
     async fn queue_send(&self, message: &Value) -> Result<(), String> {
+        self.fault("queue_send").await?;
         self.queue.borrow_mut().push(message.clone());
         Ok(())
     }
 
     async fn secret_store_get(&self, binding: &str) -> Result<Option<String>, String> {
+        self.fault("secret_store_get").await?;
         Ok(self.secrets.borrow().get(binding).cloned())
     }
 

@@ -33,8 +33,9 @@
 //! the deadline rather than left to finish in the background, so its answer
 //! is not cached for the next question.
 
+use crate::failure::console;
 use crate::lang::js;
-use crate::platform::{HttpRequest, Platform};
+use crate::platform::{within, HttpRequest, Platform};
 use crate::types::GroundChunk;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -505,7 +506,7 @@ fn remaining(p: &impl Platform, deadline: u64) -> Option<u32> {
 enum Asked {
     Hits(Vec<Hit>),
     Slow,
-    Failed,
+    Failed(String),
 }
 
 async fn fetch_hits<P: Platform>(p: &P, site: &OwnSite, query: &str, deadline: u64) -> Asked {
@@ -590,7 +591,7 @@ async fn fetch_hits<P: Platform>(p: &P, site: &OwnSite, query: &str, deadline: u
     }
     match result {
         Ok(h) => Asked::Hits(h),
-        Err(_) => Asked::Failed,
+        Err(e) => Asked::Failed(e),
     }
 }
 
@@ -603,9 +604,18 @@ async fn search_site<P: Platform>(
     if own_site_down(site, p.now_ms()) {
         return vec![];
     }
-    match fetch_hits(p, site, query, deadline).await {
+    // The deadline holds for the kept copy too: a store that hangs is slow.
+    let asked = async { Ok(fetch_hits(p, site, query, deadline).await) };
+    let left = remaining(p, deadline).unwrap_or(0);
+    match within(p, left, "own site", asked)
+        .await
+        .unwrap_or(Asked::Slow)
+    {
         // Slow is not down: this answer goes on without the site, and the breaker stays shut.
-        Asked::Slow => vec![],
+        Asked::Slow => {
+            console::warn(&format!("own site too slow {}", site.name()));
+            vec![]
+        }
         Asked::Hits(hits) => {
             DOWN_UNTIL.with(|d| d.borrow_mut().remove(site.id()));
             hits.into_iter()
@@ -621,7 +631,8 @@ async fn search_site<P: Platform>(
                 })
                 .collect()
         }
-        Asked::Failed => {
+        Asked::Failed(e) => {
+            console::warn(&format!("own site unavailable {} {e}", site.name()));
             let until = p.now_ms() + OWN_SITE_COOLDOWN_MS;
             DOWN_UNTIL.with(|d| d.borrow_mut().insert(site.id(), until));
             vec![]
@@ -669,7 +680,8 @@ where
             .iter()
             .map(|c| format!("{}\n{}", c.title, js::slice(&c.content, 600)))
             .collect();
-        if let Ok(vs) = embed(inputs).await {
+        let ranked = embed(inputs).await;
+        if let Ok(vs) = &ranked {
             if vs.len() == chunks.len() {
                 let mut scored: Vec<(GroundChunk, f64)> = chunks
                     .into_iter()
@@ -684,7 +696,10 @@ where
                     .collect();
             }
         }
-        // The ranking is unavailable: matching words.
+        let why = ranked.err().unwrap_or_else(|| "short answer".into());
+        console::warn(&format!(
+            "own site ranking unavailable, matching words {why}"
+        ));
     }
     let want = terms(query);
     chunks

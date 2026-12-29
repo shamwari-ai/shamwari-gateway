@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 base64 = "0.23.1"
+# Hands on the pieces of a streamed answer, and the question's vector.
+futures-channel = "0.3.34"
 # Joins the own-sites searches and the Ground search, as the TypeScript Promise.all does.
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 getrandom = "0.4.3"
@@ -32,8 +34,6 @@ futures = { version = "0.3.34", features = ["executor"] }
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# Hands the pieces of a streamed answer to the response body.
-futures-channel = "0.3.34"
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
