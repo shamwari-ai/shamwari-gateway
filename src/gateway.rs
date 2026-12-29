@@ -37,6 +37,7 @@ use crate::ai_gateway::{
     infer, infer_stream, InferError, InferenceResult, InferenceStream, Piece, Prompt,
     RequestMetadata,
 };
+use crate::allowance::{count_answer, has_allowance, over_allowance};
 use crate::auth::{auth_failure, authenticate, js_truthy, person_session_token, AuthResult};
 use crate::channels::{handle_channel, sms::SMS, ussd::USSD, ChannelAdapter, ChannelText};
 use crate::config::Config;
@@ -169,7 +170,10 @@ fn language_of(messages: &[Message]) -> Option<&'static str> {
 }
 
 /// The 429 a spent caller gets, or `None` while there is quota left.
-async fn quota<P: Platform>(p: &P, cfg: &Config, auth: &AuthContext) -> Option<Resp> {
+async fn quota<P: Platform>(p: &P, cfg: &Config, req: &Req, auth: &AuthContext) -> Option<Resp> {
+    if has_allowance(cfg, auth) {
+        return over_allowance(p, req, auth).await;
+    }
     over_quota(p, cfg, auth).await.then(|| {
         Resp::json(
             &json!({ "error": "quota_exceeded", "tier": auth.tier, "upgrade": UPGRADE_URL }),
@@ -215,7 +219,7 @@ pub async fn admit<P: Platform>(
         other => return Ok(Err(auth_failure(&other))),
     };
     if !defer_quota {
-        if let Some(over) = quota(p, cfg, &auth).await {
+        if let Some(over) = quota(p, cfg, req, &auth).await {
             return Ok(Err(over));
         }
     }
@@ -669,7 +673,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
     };
 
     let Some(raw_key) = raw_key else {
-        if let Some(over) = quota(p, cfg, &a.auth).await {
+        if let Some(over) = quota(p, cfg, req, &a.auth).await {
             return Ok(over);
         }
         return chat.shaped().await;
@@ -717,7 +721,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         Begin::New => {}
     }
 
-    if let Some(over) = quota(p, cfg, &a.auth).await {
+    if let Some(over) = quota(p, cfg, req, &a.auth).await {
         idem::release(p, &k).await;
         return Ok(over);
     }
@@ -881,11 +885,12 @@ impl<P: Platform> Chat<'_, P> {
         };
         match answered {
             Ok(Answer::Whole(result)) => {
+                self.count(&to_model, &result, true).await;
                 let (answer, records) = generated.finish(&result);
                 self.record(records).await;
                 Ok(Resp::json(&answer, 200))
             }
-            Ok(Answer::Live(live, out)) => Ok(self.write(*live, out, &generated).await),
+            Ok(Answer::Live(live, out)) => Ok(self.write(*live, out, &generated, &to_model).await),
             Err(e) => {
                 // Every inference path failed. With a Ground hit there is
                 // still a cited answer to give; without one there is nothing
@@ -960,6 +965,7 @@ impl<P: Platform> Chat<'_, P> {
         mut live: InferenceStream,
         out: &dyn Out,
         generated: &Generated<'_, P>,
+        asked: &[Message],
     ) -> Resp {
         let head = ChunkHead {
             id: generated.request_id.into(),
@@ -991,22 +997,40 @@ impl<P: Platform> Chat<'_, P> {
                     } })));
                     out.send(SSE_DONE);
                     out.end();
+                    self.count(asked, &live.result(), false).await;
                     return broken;
                 }
             }
         }
         // An answer the caller stopped is metered as far as it went.
-        let (answer, records) = generated.finish(&live.result());
+        let result = live.result();
+        let (answer, records) = generated.finish(&result);
+        let whole = listening;
         if listening {
             listening = out.send(&head.finish(&answer)) && out.send(SSE_DONE);
         }
         out.end();
+        self.count(asked, &result, whole).await;
         self.record(records).await;
         if listening {
             Resp::json(&answer, 200)
         } else {
             broken
         }
+    }
+
+    /// Take the answer from a signed-in person's allowance.
+    async fn count(&self, asked: &[Message], answer: &InferenceResult, whole: bool) {
+        count_answer(
+            self.p,
+            self.cfg,
+            self.req,
+            &self.a.auth,
+            asked,
+            answer,
+            whole,
+        )
+        .await;
     }
 
     /// What follows an answer: the conversation row and the usage event.

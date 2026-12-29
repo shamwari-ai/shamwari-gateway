@@ -156,6 +156,20 @@ impl Platform for TestPlatform {
     async fn ai_run(&self, m: &str, i: &Value, o: Option<&Value>) -> Result<Value, String> {
         self.fake.ai_run(m, i, o).await
     }
+    async fn fetch_service(&self, b: &str, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.fake.fetch_service(b, req).await
+    }
+    async fn fetch_object(
+        &self,
+        b: &str,
+        name: &str,
+        req: HttpRequest,
+    ) -> Result<HttpResponse, String> {
+        self.fake.fetch_object(b, name, req).await
+    }
+    async fn write_point(&self, dataset: &str, point: &Value) {
+        self.fake.write_point(dataset, point).await
+    }
     async fn kv_get(&self, key: &str) -> Result<Option<String>, String> {
         if self.idem_kv_down.get() && key.starts_with("idem:") {
             return Err("KV down".into());

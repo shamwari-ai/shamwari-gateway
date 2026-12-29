@@ -27,7 +27,7 @@ use crate::failure::{console, from_body, from_error, FailureStep, InferenceFaile
 use crate::model_router::{tier_name, Target, DEFAULT_MAX_OUTPUT_TOKENS};
 use crate::platform::{within, AiOutput, HttpRequest, Platform};
 use crate::provenance::{resolve_license_class, WORKERS_AI_FALLBACK_MODEL};
-use crate::sse::Deltas;
+use crate::sse::{cached_tokens, Deltas};
 use crate::types::{LicenseClass, Message, Scope, Tier};
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -87,6 +87,8 @@ pub struct InferenceResult {
     pub text: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Input the provider had just seen, when it says: it costs less.
+    pub cached_tokens: u64,
     pub cache_hit: bool,
     /// The provider that actually served, per `cf-aig-provider` where present.
     pub provider: String,
@@ -318,6 +320,7 @@ fn parse(
         tool_calls: tool_calls_of(j),
         input_tokens: tokens(usage, "prompt_tokens"),
         output_tokens: tokens(usage, "completion_tokens"),
+        cached_tokens: usage.map_or(0, cached_tokens),
         ..gateway_served(provider_header, model_header, target, cache_hit)
     }
 }
@@ -366,6 +369,7 @@ fn gateway_served(
         tool_calls: Vec::new(),
         input_tokens: 0,
         output_tokens: 0,
+        cached_tokens: 0,
         cache_hit,
         license_class: resolve_license_class(&provider, &model),
         substituted: provider != target.provider || model != target.model,
@@ -554,6 +558,7 @@ fn workers_ai_served(target: &Target) -> InferenceResult {
         text: String::new(),
         input_tokens: 0,
         output_tokens: 0,
+        cached_tokens: 0,
         cache_hit: false,
         provider: "workers-ai".into(),
         model: WORKERS_AI_FALLBACK_MODEL.into(),
@@ -718,6 +723,9 @@ fn note(result: &mut InferenceResult, d: crate::sse::UpstreamDelta) -> Vec<Value
     }
     if let Some(n) = d.output_tokens {
         result.output_tokens = n;
+    }
+    if let Some(n) = d.cached_tokens {
+        result.cached_tokens = n;
     }
     d.tool_calls
 }

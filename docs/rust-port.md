@@ -44,6 +44,7 @@ This Worker deploys as `shamwari-gateway-rs` on workers.dev only:
 | `GET /ready`                | `ready::handle_ready`                          | `ready.ts`                       | done  |
 | `GET`, `POST /v1/mcp`       | `mcp::handle_list`, `mcp::handle_call`         | `mcp.ts`                         | done  |
 | `/v1/conversations…` (any)  | `saved_chats::handle`                          | `saved-chats.ts`                 | done  |
+| `GET /v1/usage`             | `allowance::handle_usage`                      | `allowance.ts`, `plan.ts`        | done  |
 | `GET /v1/models`            | `gateway::handle_models`                       | `index.ts`, `models.ts`          | done  |
 | `POST /v1/ground/context`   | `gateway::handle_ground_context`               | `groundContext` in `index.ts`    | done  |
 | `POST /v1/chat/completions` | `gateway::handle_chat`                         | `worker.fetch` in `index.ts`     | done  |
@@ -85,18 +86,17 @@ included.
 Read from the TypeScript gateway at `08ad34b` (2026-12-29). It keeps growing, so
 read it again before the cutover.
 
-| What                                                                                      | TypeScript                                     | State here                                                                   |
-| ----------------------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
-| What a person has used, and their plan's limits (`GET /v1/usage`)                         | `allowance.ts`, `plan.ts`, `usage-limits.json` | not started; it needs the `PersonUsage` Durable Object and its stored totals |
-| The whole of a long chat for a plan that includes it, and its summary (`summarise: true`) | `memory.ts`                                    | not started; everyone gets the short window (`limits.rs`)                    |
-| GitHub repositories (`/v1/projects/repositories`, `…/github/*`)                           | `repositories.ts`                              | not started; its CORS paths are here                                         |
-| Weather, events and places in an answer                                                   | `live.ts`                                      | not started                                                                  |
-| Request metrics and plan-limit counts                                                     | `metrics.ts`                                   | not started                                                                  |
-| Public docs search (off in production)                                                    | `ai-search.ts`                                 | not started                                                                  |
-| The sink over the `SERVERS_API` binding, with no key                                      | `servers-api.ts`, `sink.ts`                    | still writes to Core                                                         |
-| The exact models a caller may name                                                        | `models.ts`                                    | draft, #31                                                                   |
-| The commit in `/health`                                                                   | `index.ts`                                     | not started                                                                  |
-| Changes since November to modules marked done above                                       | all of them                                    | not compared line by line                                                    |
+| What                                                                                      | TypeScript                  | State here                                                |
+| ----------------------------------------------------------------------------------------- | --------------------------- | --------------------------------------------------------- |
+| The whole of a long chat for a plan that includes it, and its summary (`summarise: true`) | `memory.ts`                 | not started; everyone gets the short window (`limits.rs`) |
+| GitHub repositories (`/v1/projects/repositories`, `…/github/*`)                           | `repositories.ts`           | not started; its CORS paths are here                      |
+| Weather, events and places in an answer                                                   | `live.ts`                   | not started                                               |
+| Request metrics and plan-limit counts                                                     | `metrics.ts`                | not started                                               |
+| Public docs search (off in production)                                                    | `ai-search.ts`              | not started                                               |
+| The sink over the `SERVERS_API` binding, with no key                                      | `servers-api.ts`, `sink.ts` | still writes to Core                                      |
+| The exact models a caller may name                                                        | `models.ts`                 | draft, #31                                                |
+| The commit in `/health`                                                                   | `index.ts`                  | not started                                               |
+| Changes since November to modules marked done above                                       | all of them                 | not compared line by line                                 |
 
 ## The two rules
 
@@ -247,9 +247,16 @@ custom_domain = true }]` to `wrangler.toml` here, and remove the `routes`
    (`shamwari-sink`, `max_batch_size = 100`, `max_batch_timeout = 10`,
    `max_retries = 5`, `dead_letter_queue = "shamwari-sink-dlq"`) and remove
    `queues.consumers` from `wrangler.jsonc`. A queue has one consumer.
-4. **Turn the sink on** once it has a home (step 5): set `SINK_ENABLED =
+4. **Keep each person's usage.** The totals live in the TypeScript Worker's
+   `PersonUsage` objects. Bind to those, so that nobody starts from zero and
+   going back is still only moving the route: `[[durable_objects.bindings]]`
+   with `name = "PERSON_USAGE"`, `class_name = "PersonUsage"` and
+   `script_name = "shamwari-gateway"`. Until then this Worker has no binding
+   and a signed-in person has the monthly cap. Add the `LIMITS` dataset
+   (`shamwari_limits`) with it.
+5. **Turn the sink on** once it has a home (step 6): set `SINK_ENABLED =
 "true"` (or remove it) here.
-5. **Set the secrets** on `shamwari-gateway-rs`: `CHANNEL_WEBHOOK_SECRET`,
+6. **Set the secrets** on `shamwari-gateway-rs`: `CHANNEL_WEBHOOK_SECRET`,
    `CHANNEL_API_KEY`, and the Servers API credential, `SERVERS_API_TOKEN` and
    `SERVERS_API_INTERNAL_KEY` (a token and an internal key that both carry the
    `shamwari` scope). Then set `SERVERS_API_ENABLED = "true"`. The Worker
@@ -263,8 +270,13 @@ custom_domain = true }]` to `wrangler.toml` here, and remove the `routes`
    credential and the owner named in `x-shamwari-person` (shamwari#266). The
    sink still writes to Core's `/sink/bulk` until the Servers API serves it
    (nyuchi-servers-api#46), so keep `SINK_ENABLED = "false"` until then.
-6. **Soak.** Watch Workers Logs, the `shamwari-sink` backlog and DLQ, and
+7. **Soak.** Watch Workers Logs, the `shamwari-sink` backlog and DLQ, and
    `platform.serviceHealth` for at least a week, with the TypeScript Worker
    still deployed (no route) so a rollback is moving the route back.
-7. **Delete the TypeScript gateway** (`shamwari/gateway`) and its Worker once
-   the soak is clean.
+8. **Take over the usage objects, then delete the TypeScript gateway**
+   (`shamwari/gateway`) and its Worker, once the soak is clean. Take
+   `script_name` off the binding and add a migration with
+   `transferred_classes = [{ from = "PersonUsage", from_script =
+"shamwari-gateway", to = "PersonUsage" }]`. The class here has the same name
+   and stores the same shape: in the local runtime each gateway reads and adds
+   to what the other one stored.

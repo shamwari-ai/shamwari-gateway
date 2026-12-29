@@ -139,6 +139,16 @@ pub struct UpstreamDelta {
     pub tool_calls: Vec<Value>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// How much of the input the provider had already seen, when it says.
+    pub cached_tokens: Option<u64>,
+}
+
+/// How much of the input the provider had just seen, from a usage block.
+pub fn cached_tokens(usage: &Value) -> u64 {
+    usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +200,7 @@ pub fn parse_upstream_delta(data: &str) -> Option<Upstream> {
         tool_calls,
         input_tokens: tokens("prompt_tokens"),
         output_tokens: tokens("completion_tokens"),
+        cached_tokens: j.get("usage").map(cached_tokens).filter(|n| *n > 0),
     }))
 }
 
