@@ -374,6 +374,7 @@ fn config_from(env: &Env) -> Config {
         servers_api_token: b("SERVERS_API_TOKEN"),
         servers_api_internal_key: b("SERVERS_API_INTERNAL_KEY"),
         servers_api_binding: env.service(crate::keys::SERVERS_API_BINDING).is_ok(),
+        live_binding: env.service(crate::live::LIVE_BINDING).is_ok(),
         person_usage_binding: env
             .durable_object(crate::allowance::PERSON_USAGE_BINDING)
             .is_ok(),

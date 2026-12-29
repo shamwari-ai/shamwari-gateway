@@ -14,6 +14,7 @@ use crate::ground_store::{
 };
 use crate::lang::js;
 use crate::limits::cap_embedding_text;
+use crate::live::{ask_live, LiveFacts};
 use crate::own_sites::{rank_own_sites, search_own_sites};
 use crate::platform::Platform;
 use crate::scope::{provider_scope, Destination, ScopeRefusal, ScopeResolution};
@@ -100,16 +101,24 @@ pub fn context_line(n: usize, c: &GroundChunk) -> String {
     format!("[{n}] {cite}{eff}{link}\n{}", c.content)
 }
 
-/// The passages, listed for the model. Called "sources", the word the
+/// The passages, listed for the model, then what it must know for this question
+/// alone (`live.rs`). Called "sources", the word the
 /// instructions use: the model never sees our internal name for them.
-pub fn sources(chunks: &[GroundChunk]) -> String {
+pub fn sources(chunks: &[GroundChunk], notes: &[String]) -> String {
     let context = chunks
         .iter()
         .enumerate()
         .map(|(i, c)| context_line(i + 1, c))
         .collect::<Vec<_>>()
         .join("\n\n");
-    format!("--- SOURCES ---\n{context}\n--- END SOURCES ---")
+    let mut parts = Vec::new();
+    if !chunks.is_empty() {
+        parts.push(format!("--- SOURCES ---\n{context}\n--- END SOURCES ---"));
+    }
+    if !notes.is_empty() {
+        parts.push(format!("--- FOR THIS QUESTION ---\n{}", notes.join("\n")));
+    }
+    parts.join("\n\n")
 }
 
 fn vector(v: &Value) -> Option<Vec<f64>> {
@@ -247,6 +256,16 @@ where
         }
     };
 
+    // Weather and our other services (`live.rs`), under the same Rule 1 gate
+    // and in parallel. Never fails.
+    let live = async {
+        if cloud_may_see && scope == Scope::Platform {
+            ask_live(p, cfg, messages).await
+        } else {
+            LiveFacts::default()
+        }
+    };
+
     let grounded = async {
         let mut embedding: Option<Vec<f64>> = None;
         if cloud_may_see {
@@ -313,7 +332,7 @@ where
         Ok::<_, ScopeRefusal>((embedding, found))
     };
 
-    let (sites, grounded) = futures_util::future::join(own_sites, grounded).await;
+    let (sites, grounded, live) = futures_util::future::join3(own_sites, grounded, live).await;
     let (embedding, found) = grounded?;
     let (mut chunks, unavailable, core_needs) = match found {
         Ok((chunks, needs)) => (chunks, false, needs),
@@ -341,16 +360,19 @@ where
     .await;
     chunks.extend(from_sites);
 
-    if chunks.is_empty() {
+    // A live fact is the direct answer to what was asked, so it goes first.
+    chunks.splice(0..0, live.chunks);
+
+    if chunks.is_empty() && live.notes.is_empty() {
         return Ok(GroundResult::ungrounded(unavailable, core_needs));
     }
-    let sources = sources(&chunks);
+    let sources = sources(&chunks, &live.notes);
     Ok(GroundResult {
         system_prompt: format!("{BASE}\n\n{sources}"),
         sources,
+        hit: !chunks.is_empty(),
+        unavailable: chunks.is_empty() && unavailable,
         chunks,
-        hit: true,
-        unavailable: false,
         core_needs_own_information: core_needs,
     })
 }
@@ -760,6 +782,65 @@ mod tests {
                  [2] Constitution of Zimbabwe\nSecond.\n--- END SOURCES ---"
             )
         );
+    }
+
+    /// What `shamwari-live` answers, over a platform that has it bound.
+    fn with_live(answer: Value) -> (FakePlatform, Config) {
+        crate::live::reset_live_breaker();
+        let p = platform();
+        p.on_fn(move |r| {
+            r.url.contains("shamwari-live").then(|| {
+                Ok(crate::platform::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: answer.to_string(),
+                })
+            })
+        });
+        let cfg = Config {
+            live_binding: true,
+            ..env()
+        };
+        (p, cfg)
+    }
+
+    #[test]
+    fn a_live_fact_goes_first_with_its_name_and_link_to_cite() {
+        let fact = json!({ "title": "Weather in Harare", "content": "Today: 17°C to 23°C.", "authority": "Mukoko Weather", "url": "https://weather.mukoko.com/harare" });
+        let (p, cfg) = with_live(json!({ "items": [fact], "notes": [] }));
+        let core = Core::new(|_| Ok(json!({ "chunks": [chunk("platform")], "scope": "platform" })));
+        let d = resolution(Scope::Platform, Destination::Cloud);
+        let r = run(&p, &cfg, &core, "weather in Harare", &d).unwrap();
+        assert!(r.hit);
+        assert_eq!(r.chunks.len(), 2);
+        assert!(r.sources.starts_with("--- SOURCES ---\n[1] Weather in Harare — Mukoko Weather\nLink: https://weather.mukoko.com/harare\nToday: 17°C to 23°C.\n\n[2] Constitution"));
+    }
+
+    #[test]
+    fn a_live_note_is_passed_on_with_nothing_to_cite() {
+        let (p, cfg) = with_live(json!({ "items": [], "notes": ["Ask which town."] }));
+        let d = resolution(Scope::Platform, Destination::Cloud);
+        let r = run(&p, &cfg, &Core::empty(), "will it rain", &d).unwrap();
+        assert!(!r.hit && r.chunks.is_empty());
+        assert_eq!(r.sources, "--- FOR THIS QUESTION ---\nAsk which town.");
+        assert_eq!(r.system_prompt, format!("{BASE}\n\n{}", r.sources));
+    }
+
+    #[test]
+    fn live_facts_are_never_asked_for_a_personal_or_a_community_question() {
+        let (p, cfg) = with_live(json!({ "items": [], "notes": ["n"] }));
+        let own = ScopeResolution {
+            without_own_information: true,
+            ..resolution(Scope::Platform, Destination::Cloud)
+        };
+        for d in [
+            own,
+            resolution(Scope::Personal, Destination::Mind),
+            resolution(Scope::Community, Destination::Cloud),
+        ] {
+            run(&p, &cfg, &Core::empty(), "weather in Harare", &d).unwrap();
+        }
+        assert!(p.services.borrow().is_empty());
     }
 
     #[test]
