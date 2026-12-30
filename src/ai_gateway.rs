@@ -418,7 +418,17 @@ pub async fn via_gateway<'a, P: Platform>(
     // RULE 1, where the call is made. Outside the fallible part: a refusal is
     // a bug in a caller, and must not be swallowed as "the gateway is unavailable".
     provider_scope(meta.scope)?;
-    let failure = match attempt(p, cfg, target, prompt.into(), meta, skip_cache, max_tokens).await {
+    let failure = match attempt(
+        p,
+        cfg,
+        target,
+        prompt.into(),
+        meta,
+        GatewayRoute::Dynamic { skip_cache },
+        max_tokens,
+    )
+    .await
+    {
         Ok(out) => return Ok(Some(out)),
         Err(f) => f,
     };
@@ -472,27 +482,80 @@ async fn gateway_token<P: Platform>(p: &P) -> Result<String, StepFailure> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GatewayRoute {
+    Dynamic { skip_cache: bool },
+    Exact,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routed_gateway_request(
+    cfg: &Config,
+    token: &str,
+    target: &Target,
+    prompt: Prompt<'_>,
+    meta: &RequestMetadata,
+    route: GatewayRoute,
+    max_tokens: u32,
+    stream: bool,
+) -> Result<HttpRequest, StepFailure> {
+    let skip_cache = match route {
+        GatewayRoute::Dynamic { skip_cache } => skip_cache,
+        GatewayRoute::Exact => true,
+    };
+    let mut req = gateway_request(cfg, token, prompt, meta, skip_cache, max_tokens, stream);
+    if matches!(route, GatewayRoute::Exact) {
+        let mut body: Value = serde_json::from_str(req.body.as_deref().unwrap_or_default())
+            .map_err(|e| threw(e.to_string()))?;
+        body["model"] = json!(format!("{}/{}", target.provider, target.model));
+        req.body = Some(body.to_string());
+    }
+    Ok(req)
+}
+
+fn check_exact(route: GatewayRoute, out: &InferenceResult, status: u16) -> Result<(), StepFailure> {
+    if matches!(route, GatewayRoute::Exact) && out.substituted {
+        return Err(StepFailure {
+            step: FailureStep::AiGateway,
+            status: Some(status),
+            code: Some(json!("model_substitution")),
+            message: "the gateway returned a different model than requested".into(),
+        });
+    }
+    Ok(())
+}
+
 async fn attempt<P: Platform>(
     p: &P,
     cfg: &Config,
     target: &Target,
     prompt: Prompt<'_>,
     meta: &RequestMetadata,
-    skip_cache: bool,
+    route: GatewayRoute,
     max_tokens: u32,
 ) -> Result<InferenceResult, StepFailure> {
     let token = gateway_token(p).await?;
-    let req = gateway_request(cfg, &token, prompt, meta, skip_cache, max_tokens, false);
+    let req = routed_gateway_request(cfg, &token, target, prompt, meta, route, max_tokens, false)?;
     let res = p.fetch(req).await.map_err(threw)?;
     if res.ok() {
         let j: Value = serde_json::from_str(&res.body).map_err(|e| threw(e.to_string()))?;
+        let reported_model = res.header("cf-aig-model").or_else(|| {
+            matches!(route, GatewayRoute::Exact)
+                .then(|| j.get("model").and_then(Value::as_str))
+                .flatten()
+        });
+        let normalized_model = reported_model.map(|model| match route {
+            GatewayRoute::Exact => model.strip_prefix("workers-ai/").unwrap_or(model),
+            GatewayRoute::Dynamic { .. } => model,
+        });
         let out = parse(
             &j,
             res.header("cf-aig-provider"),
-            res.header("cf-aig-model"),
+            normalized_model,
             target,
             res.header("cf-aig-cache-status") == Some("HIT"),
         );
+        check_exact(route, &out, res.status)?;
         if out.answers() {
             return Ok(out);
         }
@@ -587,6 +650,34 @@ fn workers_ai_served(target: &Target) -> InferenceResult {
         finish_reason: "stop".into(),
         tool_calls: Vec::new(),
     }
+}
+
+/// Exact user choice never enters the dynamic route or falls back to a
+/// different model, even when a successful response identifies a substitute.
+pub async fn infer_exact<'a, P: Platform>(
+    p: &P,
+    cfg: &Config,
+    target: &Target,
+    prompt: impl Into<Prompt<'a>>,
+    meta: &RequestMetadata,
+    max_tokens: u32,
+) -> Result<InferenceResult, InferError> {
+    provider_scope(meta.scope).map_err(InferError::ScopeRefusal)?;
+    attempt(
+        p,
+        cfg,
+        target,
+        prompt.into(),
+        meta,
+        GatewayRoute::Exact,
+        max_tokens,
+    )
+    .await
+    .map_err(|failure| {
+        InferError::Failed(InferenceFailed {
+            failures: vec![failure],
+        })
+    })
 }
 
 /// Both steps, in order: the gateway, then Workers AI.
@@ -747,16 +838,18 @@ fn note(result: &mut InferenceResult, d: crate::sse::UpstreamDelta) -> Vec<Value
     d.tool_calls
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt_stream<P: Platform>(
     p: &P,
     cfg: &Config,
     target: &Target,
     prompt: Prompt<'_>,
     meta: &RequestMetadata,
+    route: GatewayRoute,
     max_tokens: u32,
 ) -> Result<InferenceStream, StepFailure> {
     let token = gateway_token(p).await?;
-    let req = gateway_request(cfg, &token, prompt, meta, false, max_tokens, true);
+    let req = routed_gateway_request(cfg, &token, target, prompt, meta, route, max_tokens, true)?;
     let res = p.fetch_stream(req).await.map_err(threw)?;
     let status = res.status;
     if !(200..300).contains(&status) {
@@ -774,14 +867,35 @@ async fn attempt_stream<P: Platform>(
     {
         let body = res.text().await.map_err(threw)?;
         let j: Value = serde_json::from_str(&body).map_err(|e| threw(e.to_string()))?;
-        let out = parse(&j, provider.as_deref(), model.as_deref(), target, cache_hit);
+        let reported = model.as_deref().or_else(|| {
+            matches!(route, GatewayRoute::Exact)
+                .then(|| j.get("model").and_then(Value::as_str))
+                .flatten()
+        });
+        let normalized = reported.map(|m| {
+            if matches!(route, GatewayRoute::Exact) {
+                m.strip_prefix("workers-ai/").unwrap_or(m)
+            } else {
+                m
+            }
+        });
+        let out = parse(&j, provider.as_deref(), normalized, target, cache_hit);
+        check_exact(route, &out, status)?;
         return if out.answers() {
             Ok(InferenceStream::whole(out))
         } else {
             Err(no_text(status))
         };
     }
-    let served = gateway_served(provider.as_deref(), model.as_deref(), target, cache_hit);
+    let normalized = model.as_deref().map(|m| {
+        if matches!(route, GatewayRoute::Exact) {
+            m.strip_prefix("workers-ai/").unwrap_or(m)
+        } else {
+            m
+        }
+    });
+    let served = gateway_served(provider.as_deref(), normalized, target, cache_hit);
+    check_exact(route, &served, status)?;
     InferenceStream::open(Deltas::new(res.body), served)
         .await
         .map_err(threw)?
@@ -807,6 +921,38 @@ async fn workers_ai_stream<P: Platform>(
     }
 }
 
+/// Streaming exact selection never retries with a different model.
+pub async fn infer_exact_stream<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    target: &Target,
+    prompt: Prompt<'_>,
+    meta: &RequestMetadata,
+    max_tokens: u32,
+) -> Result<InferenceStream, InferError> {
+    provider_scope(meta.scope).map_err(InferError::ScopeRefusal)?;
+    let open = async {
+        Ok(attempt_stream(
+            p,
+            cfg,
+            target,
+            prompt,
+            meta,
+            GatewayRoute::Exact,
+            max_tokens,
+        )
+        .await)
+    };
+    let failure = match within(p, GATEWAY_TIMEOUT_MS, "ai gateway", open).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(f)) => f,
+        Err(e) => threw(e),
+    };
+    Err(InferError::Failed(InferenceFailed {
+        failures: vec![failure],
+    }))
+}
+
 /// Streaming counterpart of [`infer`]: the same two steps, the same Rule 1
 /// check before each, the same "no text is a failure".
 pub async fn infer_stream<P: Platform>(
@@ -821,7 +967,18 @@ pub async fn infer_stream<P: Platform>(
     // The bound covers opening the stream, first text included; the answer
     // itself then takes the time it takes. Dropping what did not open in time
     // stops it, so no hung request runs on behind the next step.
-    let open = async { Ok(attempt_stream(p, cfg, target, prompt, meta, max_tokens).await) };
+    let open = async {
+        Ok(attempt_stream(
+            p,
+            cfg,
+            target,
+            prompt,
+            meta,
+            GatewayRoute::Dynamic { skip_cache: false },
+            max_tokens,
+        )
+        .await)
+    };
     let failure = match within(p, GATEWAY_TIMEOUT_MS, "ai gateway", open).await {
         Ok(Ok(stream)) => return Ok(stream),
         Ok(Err(f)) => f,
