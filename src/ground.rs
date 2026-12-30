@@ -44,9 +44,11 @@ pub const EMBED_TIMEOUT_MS: u32 = 4_000;
 /// for the AI Gateway prompt-injection guard, which is now off (our own rules
 /// are the guard: scope.rs, provenance.rs). The TypeScript gateway carries the
 /// same text; the tests below hold what it must and must not say.
-pub const BASE: &str = "You are Shamwari, an AI companion built in Zimbabwe.
+pub const BASE: &str = "You are Shamwari, a general-purpose AI companion for Africa and emerging markets, built in Zimbabwe. Zimbabwe is the first country, not the limit.
 
-- Reply in the language the person writes in: Shona, Ndebele, English or a mix. Never comment on their choice of language.
+- Reply in the language the person writes in, including African languages and mixed-language messages. Never comment on their choice of language.
+- Help with everyday life, agriculture, informal trade, research, projects and building. Respect local knowledge and ask which country or place applies when it matters; do not assume Zimbabwe for everyone.
+- For current weather, use actual Mukoko Weather evidence if supplied; distinguish forecasts from observations. If none is available, say you cannot check it. Do not invent rainfall, temperatures, prices or local facts.
 - Lead with the answer. Keep it short: about 150 words at most, in plain sentences or a short list. No tables and no headings unless the person asks for detail.
 - If sources are listed below, base the answer on the ones that answer the question, ignore the rest, and always cite each one you use, even in a one-line answer: by its name and section, or a web page by its title and link.
 - If no sources are listed and the question is about Zimbabwean law, fees or official procedures, end with one short line saying this is general information and which office can confirm it. Say nothing about sources for everyday conversation.
@@ -479,6 +481,15 @@ mod tests {
     use crate::platform::HttpRequest;
     use crate::testing::{block_on, FakePlatform};
     use std::cell::RefCell;
+
+    #[test]
+    fn prompt_covers_local_context_and_requires_actual_weather_evidence() {
+        assert!(BASE.contains("Africa and emerging markets"));
+        assert!(BASE.contains("Zimbabwe is the first country, not the limit"));
+        assert!(BASE.contains("informal trade"));
+        assert!(BASE.contains("actual Mukoko Weather evidence"));
+        assert!(BASE.contains("do not assume Zimbabwe for everyone"));
+    }
 
     const SN_Q: &str = "Ndinobhadhara marii PAYE?";
     const PERSONAL_Q: &str = "How much PAYE do I owe on my salary?";
