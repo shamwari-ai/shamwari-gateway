@@ -1,13 +1,13 @@
 # Shamwari Gateway
 
-> The Shamwari Cloud edge gateway — routed inference, grounded in Zimbabwean law and policy. Rust on Cloudflare Workers (workers-rs).
+> The Shamwari Cloud edge gateway — routed inference and attributable local knowledge for Africa and emerging markets. Rust on Cloudflare Workers (workers-rs).
 
 [![Lint](https://github.com/shamwari-ai/shamwari-gateway/actions/workflows/lint.yml/badge.svg)](https://github.com/shamwari-ai/shamwari-gateway/actions/workflows/lint.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 ![Rust](https://img.shields.io/badge/Rust-workers--rs-000000?style=flat-square&logo=rust&logoColor=white)
 ![Cloudflare Workers](https://img.shields.io/badge/Cloudflare_Workers-F38020?style=flat-square&logo=cloudflare&logoColor=white)
 
-**Default branch:** `main` | **Code still lives in:** [`shamwari/gateway`](https://github.com/shamwari-ai/shamwari/tree/main/gateway) | **Docs:** [docs.shamwari.ai/architecture](https://docs.shamwari.ai/architecture)
+**Default branch:** `main` | **Compatibility source:** [`shamwari/gateway`](https://github.com/shamwari-ai/shamwari/tree/main/gateway) | **Docs:** [docs.shamwari.ai/architecture](https://docs.shamwari.ai/architecture)
 
 ---
 
@@ -16,7 +16,7 @@
 This repository is the Shamwari edge gateway, in Rust. It is being ported from
 the TypeScript Worker in
 [`shamwari/gateway`](https://github.com/shamwari-ai/shamwari/tree/main/gateway),
-which keeps serving `api.shamwari.ai` until every route here passes parity.
+which remains a compatibility reference until every required route passes parity and rollout is verified.
 See [docs/rust-port.md](docs/rust-port.md) for the plan, the module table and
 what each route needs before the cutover.
 
@@ -26,6 +26,12 @@ cargo clippy --all-targets -- -D warnings
 bash scripts/build-worker.sh    # the wasm32 Worker, as Cloudflare builds it
 npx wrangler dev                # run it locally
 ```
+
+The product supports everyday questions, local languages, agriculture,
+weather intelligence, research, informal trade and project work. Zimbabwe
+is the first country. The gateway prompt mirrors the compatibility gateway;
+legal grounding is a specialised proof, not a limit. See the
+[parent product direction](https://github.com/shamwari-ai/shamwari/blob/main/docs/product-positioning.md).
 
 ## What it serves
 
