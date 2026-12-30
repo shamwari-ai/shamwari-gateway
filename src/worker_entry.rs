@@ -407,6 +407,7 @@ fn config_from(env: &Env) -> Config {
         auth_cache_ttl: b("AUTH_CACHE_TTL"),
         economy_model: b("ECONOMY_MODEL"),
         standard_model: b("STANDARD_MODEL"),
+        direct_chat_models: b("DIRECT_CHAT_MODELS"),
         surface: b("SURFACE"),
         mind_available: b("MIND_AVAILABLE"),
         channel_webhook_secret: b("CHANNEL_WEBHOOK_SECRET"),

@@ -34,8 +34,8 @@ use crate::agentic::{
     agentic_allowed, normalize_messages, parse_tools, wants_tools, CHANNEL_HEADER,
 };
 use crate::ai_gateway::{
-    infer, infer_stream, InferError, InferenceResult, InferenceStream, Piece, Prompt,
-    RequestMetadata,
+    infer, infer_exact, infer_exact_stream, infer_stream, InferError, InferenceResult,
+    InferenceStream, Piece, Prompt, RequestMetadata,
 };
 use crate::allowance::{count_answer, has_allowance, over_allowance};
 use crate::auth::{auth_failure, authenticate, js_truthy, person_session_token, AuthResult};
@@ -56,7 +56,8 @@ use crate::memory::{
     chat_affinity, device_chars, long_prompt, long_window, remembers_whole_chat, SUMMARY_REQUEST,
 };
 use crate::model_router::{
-    apply_reach, is_reach, policy, route, Reach, Reached, DEFAULT_MAX_OUTPUT_TOKENS, REACHES,
+    apply_reach, is_reach, policy, route, Reach, Reached, Target, DEFAULT_MAX_OUTPUT_TOKENS,
+    REACHES,
 };
 use crate::personal::{
     needs_own_information, without_personal_turns, OWN_INFORMATION_CODE, OWN_INFORMATION_NOTICE,
@@ -649,6 +650,54 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         },
     };
 
+    // An explicit model is only accepted if discoverable in this deployment.
+    // Preserve the legacy "shamwari" selector (and omitted/null automatic).
+    let direct = match a.body.get("model") {
+        None | Some(Value::Null) => None,
+        Some(v)
+            if v.as_str()
+                .is_some_and(|id| id == "shamwari" || policy().alias(id).is_some()) =>
+        {
+            None
+        }
+        Some(v) => match v
+            .as_str()
+            .and_then(|id| crate::models::direct_target(cfg, id))
+        {
+            Some(target) => Some(target),
+            None => {
+                return Ok(Resp::json(
+                    &json!({
+                        "error": "invalid_model",
+                        "message": "Select a model from GET /v1/models",
+                    }),
+                    400,
+                ))
+            }
+        },
+    };
+    if direct
+        .as_ref()
+        .is_some_and(|target| apply_reach(target.clone(), reach, cfg).clamped)
+    {
+        return Ok(Resp::json(
+            &json!({
+                "error": "model_not_available_for_reach",
+                "message": "The requested model exceeds this channel's tier limit",
+            }),
+            400,
+        ));
+    }
+    if direct.is_some() && extractive_mode {
+        return Ok(Resp::json(
+            &json!({
+                "error": "invalid_model_mode",
+                "message": "An exact model cannot be used in extractive mode",
+            }),
+            400,
+        ));
+    }
+
     let format = match a.body.get("format") {
         None => None,
         Some(v) => match is_format(v) {
@@ -747,6 +796,7 @@ pub async fn handle_chat<P: Platform>(p: &P, cfg: &Config, req: &Req, out: &dyn 
         repositories: &repositories,
         extractive_mode,
         summarise,
+        direct,
         reach,
         format,
         out: stream.then_some(out),
@@ -845,6 +895,7 @@ struct Chat<'a, P> {
     extractive_mode: bool,
     /// The chat is to be summarised, not answered.
     summarise: bool,
+    direct: Option<Target>,
     reach: Option<Reach>,
     format: Option<Format>,
     /// Where the answer is written as it comes, when that was asked for.
@@ -956,6 +1007,15 @@ impl<P: Platform> Chat<'_, P> {
         // (extractive_response). ground() already skipped the edge embedding
         // for the same reason. Core saying yes counts too.
         if a.decision.without_own_information || g.core_needs_own_information {
+            if self.direct.is_some() {
+                return Ok(Resp::json(
+                    &json!({
+                        "error": "scope_requires_local_inference",
+                        "message": "This request needs personal information and cannot use a cloud model",
+                    }),
+                    409,
+                ));
+            }
             if g.unavailable {
                 return Ok(ground_unavailable(
                     json!({ "error": "ground_unavailable", "retry": true }),
@@ -965,7 +1025,13 @@ impl<P: Platform> Chat<'_, P> {
         }
 
         let requested = a.body.get("model").and_then(Value::as_str);
-        let routed = apply_reach(route(&a.messages, requested, cfg), self.reach, cfg);
+        let routed = apply_reach(
+            self.direct
+                .clone()
+                .unwrap_or_else(|| route(&a.messages, requested, cfg)),
+            self.reach,
+            cfg,
+        );
         let target = &routed.target;
         // A built-in plugin's skill for a question that fits one, after the
         // person's own (`plugin_skills.rs`). Only here, after the personal
@@ -1006,11 +1072,17 @@ impl<P: Platform> Chat<'_, P> {
             request_id: request_id.clone(),
         };
 
-        let answered = match self.out {
-            None => infer(p, cfg, target, prompt, &meta, max_tokens)
+        let answered = match (self.direct.is_some(), self.out) {
+            (true, None) => infer_exact(p, cfg, target, prompt, &meta, max_tokens)
                 .await
                 .map(Answer::Whole),
-            Some(out) => infer_stream(p, cfg, target, prompt, &meta, max_tokens)
+            (true, Some(out)) => infer_exact_stream(p, cfg, target, prompt, &meta, max_tokens)
+                .await
+                .map(|live| Answer::Live(Box::new(live), out)),
+            (false, None) => infer(p, cfg, target, prompt, &meta, max_tokens)
+                .await
+                .map(Answer::Whole),
+            (false, Some(out)) => infer_stream(p, cfg, target, prompt, &meta, max_tokens)
                 .await
                 .map(|live| Answer::Live(Box::new(live), out)),
         };
@@ -1041,7 +1113,7 @@ impl<P: Platform> Chat<'_, P> {
                 // given word for word as the answer.
                 let mut vetted = g.chunks.clone();
                 vetted.retain(|c| !is_repository(c));
-                if vetted.is_empty() {
+                if vetted.is_empty() || self.direct.is_some() {
                     // Say WHY, all the way to the app: each step's reason
                     // (cleaned, failure.rs) and the request id that finds this
                     // in the logs.
@@ -1166,11 +1238,19 @@ impl<P: Platform> Chat<'_, P> {
     ) -> Resp {
         let head = ChunkHead {
             id: generated.request_id.into(),
-            model: format!(
-                "shamwari-{}",
-                crate::model_router::tier_name(generated.routed.target.tier)
-            )
-            .into(),
+            model: self
+                .direct
+                .as_ref()
+                .map_or_else(
+                    || {
+                        format!(
+                            "shamwari-{}",
+                            crate::model_router::tier_name(generated.routed.target.tier)
+                        )
+                    },
+                    |target| target.model.clone(),
+                )
+                .into(),
             created: self.p.now_ms() / 1000,
         };
         // Never kept for a retry: the caller did not get this answer whole.
@@ -1378,7 +1458,7 @@ impl<P: Platform> Generated<'_, P> {
         (
             json!({
                 "id": request_id,
-                "model": format!("shamwari-{tier}"),
+                "model": if self.chat.direct.is_some() { result.model.clone() } else { format!("shamwari-{tier}") },
                 "choices": [{
                     "index": 0,
                     "message": message,

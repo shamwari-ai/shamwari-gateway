@@ -56,6 +56,52 @@ fn streaming(pieces: impl Fn() -> ByteStream + 'static) -> World {
     w
 }
 
+const EXACT: &str = "@cf/qwen/qwen3.8-27b";
+
+fn exact_streaming(served: &'static str) -> World {
+    let mut cfg = env();
+    cfg.direct_chat_models = Some(EXACT.into());
+    let w = World::with(cfg);
+    w.p.fake.streams.borrow_mut().push(Box::new(move |r| {
+        r.url.starts_with(GATEWAY).then(|| {
+            Ok(StreamedResponse {
+                status: 200,
+                headers: vec![
+                    ("content-type".into(), "text/event-stream".into()),
+                    ("cf-aig-provider".into(), "workers-ai".into()),
+                    ("cf-aig-model".into(), served.into()),
+                ],
+                body: two_pieces(),
+            })
+        })
+    }));
+    w
+}
+
+#[test]
+fn exact_model_streams_native_deltas_and_keeps_its_provenance() {
+    let w = exact_streaming(EXACT);
+    let r = w.chat(PLAIN_Q, json!({"stream": true, "model": EXACT}));
+    assert!(is_stream(&r), "{r:?}");
+    let ev = events(&r);
+    assert_eq!(text(&ev), "Section 48 protects life.");
+    assert!(ev.iter().all(|e| e["model"] == EXACT));
+    assert_eq!(ev.last().unwrap()["shamwari"]["model_substituted"], false);
+    assert_eq!(w.completions()[0].1["model"], format!("workers-ai/{EXACT}"));
+    assert_eq!(w.completions()[0].1["stream"], true);
+}
+
+#[test]
+fn exact_stream_refuses_substitution_before_any_delta_or_fallback() {
+    let w = exact_streaming("@cf/zai-org/glm-5.3");
+    let r = w.chat(PLAIN_Q, json!({"stream": true, "model": EXACT}));
+    assert_eq!(r.status, 503, "{r:?}");
+    assert_eq!(r.body_json()["error"], "inference_unavailable");
+    assert_eq!(w.completions().len(), 1);
+    assert_eq!(w.ai(), w.embeds());
+    assert!(w.sink().is_empty());
+}
+
 fn two_pieces() -> ByteStream {
     let mut p = vec![delta("\n"), delta(" Section 48 "), delta("protects life.")];
     p.extend(end("stop"));
