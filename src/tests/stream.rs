@@ -294,6 +294,60 @@ fn a_stream_that_breaks_off_says_so_on_the_stream_and_keeps_nothing() {
     assert!(w.idem_keys().is_empty(), "the retry gets a proper answer");
 }
 
+#[test]
+fn a_quiet_eof_and_an_upstream_error_are_not_a_finished_chat_or_a_replay() {
+    for ending in [
+        vec![],
+        vec![Ok(
+            b"data: {\"error\":{\"message\":\"private provider detail\"}}\n\ndata: [DONE]\n\n"
+                .to_vec(),
+        )],
+        vec![Ok(b"data: {malformed-json}\n\ndata: [DONE]\n\n".to_vec())],
+    ] {
+        let w = streaming(move || {
+            let mut pieces = vec![delta("partial")];
+            pieces.extend(ending.clone());
+            body(pieces)
+        });
+        let r = w.chat_with(
+            PLAIN_Q,
+            json!({ "stream": true }),
+            &[("Idempotency-Key", "quiet-eof")],
+        );
+        let ev = events(&r);
+        assert_eq!(text(&ev), "partial");
+        assert_eq!(ev.last().unwrap()["error"]["type"], "server_error");
+        assert!(!r.body.contains("private provider detail"));
+        assert!(w.doc("conversations").is_none());
+        assert!(w.idem_keys().is_empty());
+    }
+}
+
+#[test]
+fn quiet_eof_mid_tool_call_is_not_a_completed_chat_call() {
+    let w = streaming(|| {
+        body(vec![calls(json!({
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "write_file", "arguments": "{\"path\":"}
+        }))])
+    });
+    let r = w.chat_with(
+        PLAIN_Q,
+        json!({"stream": true, "tools": [{"function": {"name": "write_file"}}]}),
+        &[
+            ("X-Shamwari-Channel", "factory"),
+            ("Idempotency-Key", "partial-tool"),
+        ],
+    );
+    assert!(is_stream(&r), "{r:?}");
+    let ev = events(&r);
+    assert_eq!(ev.last().unwrap()["error"]["type"], "server_error");
+    assert!(!ev
+        .iter()
+        .any(|e| e["choices"][0]["finish_reason"] == "tool_calls"));
+    assert!(w.idem_keys().is_empty());
+}
+
 /// A caller that stops listening after `left` more events.
 struct Impatient {
     left: Cell<usize>,
@@ -487,6 +541,11 @@ fn a_cut_or_broken_answer_ends_the_responses_stream_as_what_it_is() {
         last["response"]["incomplete_details"]["reason"],
         "max_output_tokens"
     );
+
+    let quiet = streaming(|| body(vec![delta("half")]));
+    let ev = events(&respond(&quiet, json!({})));
+    assert_eq!(ev.last().unwrap()["type"], "response.failed");
+    assert_eq!(ev.last().unwrap()["response"]["status"], "failed");
 
     let broken = streaming(|| body(vec![delta("half"), Err("reset".into())]));
     let ev = events(&respond(&broken, json!({})));

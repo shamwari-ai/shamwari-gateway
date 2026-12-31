@@ -141,6 +141,8 @@ pub struct UpstreamDelta {
     pub output_tokens: Option<u64>,
     /// How much of the input the provider had already seen, when it says.
     pub cached_tokens: Option<u64>,
+    /// Explicit provider completion, including the legacy Workers AI usage trailer.
+    terminal: bool,
 }
 
 /// How much of the input the provider had just seen, from a usage block.
@@ -155,6 +157,7 @@ pub fn cached_tokens(usage: &Value) -> u64 {
 pub enum Upstream {
     Delta(UpstreamDelta),
     Done,
+    Error,
 }
 
 /// One upstream SSE payload as a content delta.
@@ -171,6 +174,11 @@ pub fn parse_upstream_delta(data: &str) -> Option<Upstream> {
     }
     let j: Value = serde_json::from_str(data).ok()?;
     let j = j.as_object()?;
+    // Don't include provider-controlled errors (which can contain input) in logs.
+    if j.get("error").is_some_and(|e| !e.is_null()) || j.get("success") == Some(&Value::Bool(false))
+    {
+        return Some(Upstream::Error);
+    }
     let tokens = |k: &str| {
         j.get("usage")
             .and_then(|u| u.get(k))
@@ -194,6 +202,10 @@ pub fn parse_upstream_delta(data: &str) -> Option<Upstream> {
                 .unwrap_or_default(),
         ),
     };
+    let terminal = finish_reason.as_ref().is_some_and(|s| !s.is_empty())
+        || (j.get("response").and_then(Value::as_str) == Some("")
+            && tokens("prompt_tokens").is_some()
+            && tokens("completion_tokens").is_some());
     Some(Upstream::Delta(UpstreamDelta {
         text,
         finish_reason,
@@ -201,6 +213,7 @@ pub fn parse_upstream_delta(data: &str) -> Option<Upstream> {
         input_tokens: tokens("prompt_tokens"),
         output_tokens: tokens("completion_tokens"),
         cached_tokens: j.get("usage").map(cached_tokens).filter(|n| *n > 0),
+        terminal,
     }))
 }
 
@@ -211,6 +224,8 @@ pub struct Deltas {
     body: Option<ByteStream>,
     buf: Vec<u8>,
     ready: std::collections::VecDeque<UpstreamDelta>,
+    terminal: bool,
+    failure: Option<String>,
 }
 
 impl Deltas {
@@ -219,6 +234,8 @@ impl Deltas {
             body: Some(body),
             buf: Vec::new(),
             ready: Default::default(),
+            terminal: false,
+            failure: None,
         }
     }
 
@@ -226,11 +243,30 @@ impl Deltas {
         if self.body.is_none() {
             return;
         }
-        match parse_upstream_delta(&sse_data_lines(event)) {
-            Some(Upstream::Delta(d)) => self.ready.push_back(d),
-            Some(Upstream::Done) => self.body = None,
+        let data = sse_data_lines(event);
+        match parse_upstream_delta(&data) {
+            Some(Upstream::Delta(d)) => {
+                // Usage-only chunks after a finishing choice are allowed.
+                if self.terminal && (!d.text.is_empty() || !d.tool_calls.is_empty()) {
+                    self.stop_with_error("provider sent data after completion");
+                } else {
+                    self.terminal |= d.terminal;
+                    self.ready.push_back(d);
+                }
+            }
+            Some(Upstream::Done) => {
+                self.terminal = true;
+                self.body = None;
+            }
+            Some(Upstream::Error) => self.stop_with_error("provider reported an error"),
+            None if !data.is_empty() => self.stop_with_error("invalid provider stream event"),
             None => {}
         }
+    }
+
+    fn stop_with_error(&mut self, reason: &str) {
+        self.failure = Some(reason.to_owned());
+        self.body = None;
     }
 
     /// The next delta, `None` at the end. `Err`: the stream broke off.
@@ -238,6 +274,9 @@ impl Deltas {
         loop {
             if let Some(d) = self.ready.pop_front() {
                 return Ok(Some(d));
+            }
+            if let Some(reason) = self.failure.take() {
+                return Err(reason);
             }
             let Some(body) = self.body.as_mut() else {
                 return Ok(None);
@@ -258,6 +297,9 @@ impl Deltas {
                     let rest = std::mem::take(&mut self.buf);
                     self.take(&String::from_utf8_lossy(&rest));
                     self.body = None;
+                    if !self.terminal && self.failure.is_none() {
+                        self.stop_with_error("provider stream ended without completion");
+                    }
                 }
             }
         }
@@ -471,12 +513,38 @@ mod tests {
             ]),
             ["a"]
         );
-        assert_eq!(
-            texts(vec![
-                b"data: {\"response\":\"a\"}\n\ndata: {\"response\":\"b\"}"
-            ]),
-            ["a", "b"]
-        );
+        // An unframed final JSON chunk is tolerated, but must not turn a
+        // disconnected stream into a completed one.
+        let mut d = Deltas::new(body(vec![
+            b"data: {\"response\":\"a\"}\n\ndata: {\"response\":\"b\"}",
+        ]));
+        block_on(async {
+            assert_eq!(d.next().await.unwrap().unwrap().text, "a");
+            assert_eq!(d.next().await.unwrap().unwrap().text, "b");
+            assert_eq!(
+                d.next().await,
+                Err("provider stream ended without completion".into())
+            );
+            assert_eq!(d.next().await, Ok(None));
+        });
+    }
+
+    #[test]
+    fn eof_after_explicit_finish_or_workers_ai_usage_trailer_is_complete() {
+        for terminal in [
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            r#"data: {"response":"","usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+        ] {
+            let data = format!("data: {{\"response\":\"a\"}}\n\n{terminal}");
+            let mut d = Deltas::new(Box::pin(futures_util::stream::iter(vec![Ok(
+                data.into_bytes()
+            )])));
+            block_on(async {
+                assert_eq!(d.next().await.unwrap().unwrap().text, "a");
+                assert!(d.next().await.unwrap().unwrap().terminal);
+                assert_eq!(d.next().await, Ok(None));
+            });
+        }
     }
 
     #[test]
